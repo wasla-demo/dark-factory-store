@@ -52,3 +52,13 @@ def test_add_item_with_quantity(client, product):
     assert response.status_code == 201
     body = response.json()
     assert body["items"][0]["quantity"] == 3
+    assert body["items"][0]["line_total_cents"] == 750
+
+
+def test_adding_the_same_product_twice_accumulates(client, product):
+    client.post("/cart/items", json={"product_id": product["id"], "quantity": 2})
+    body = client.post("/cart/items", json={"product_id": product["id"]}).json()
+
+    assert len(body["items"]) == 1
+    assert body["items"][0]["quantity"] == 3
+    assert body["total_cents"] == 750
