@@ -1,0 +1,84 @@
+name: gates
+
+# The one required check. Nothing lands on main unless this is green.
+#
+# How the private suite gets in: the second checkout below pulls
+# <owner>/dark-factory-holdout with a token that exists only as the
+# HOLDOUT_TOKEN Actions secret. Actions secrets are write-only: GitHub never
+# shows the value again, and a pull request from a fork does not receive it.
+# The coding agent's own GitHub credentials are scoped to this repo, so it
+# cannot read that repository either.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: The gate itself must not change inside a pull request
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "${{ github.base_ref }}" || true
+          changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- .gates .github/workflows || true)"
+          if [ -n "$changed" ]; then
+            echo "::error::This pull request edits the gate itself:"
+            echo "$changed"
+            echo "A change to the gate needs a human to land it separately, not a green check it wrote for itself."
+            exit 1
+          fi
+
+      - name: Fail closed when the holdout token is missing
+        env:
+          HOLDOUT_TOKEN: ${{ secrets.HOLDOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOLDOUT_TOKEN}" ]; then
+            echo "::error::HOLDOUT_TOKEN is not set, so the acceptance suite cannot run. The gate fails instead of passing on visible tests alone."
+            echo "Add it under Settings > Secrets and variables > Actions > New repository secret."
+            exit 1
+          fi
+
+      - name: Check out the private acceptance suite
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/dark-factory-holdout
+          token: ${{ secrets.HOLDOUT_TOKEN }}
+          path: .holdout
+
+      - name: Run the gate
+        run: python .gates/gates.py
+
+      - name: Keep the gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-report
+          path: .gates/report.json
+          if-no-files-found: ignore

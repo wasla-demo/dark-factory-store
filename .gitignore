@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+*.db
+*.sqlite3
+.env
+.gates/report.json
+.gates/last-run/
+# the private acceptance suite is cloned here by CI, never committed
+.holdout/

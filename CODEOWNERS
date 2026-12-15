@@ -1,0 +1,5 @@
+# Replace @OWNER with your GitHub username (scripts/setup-github.sh does it for you).
+# Enable "Require review from Code Owners" on main only if a second account or an
+# org team can review; a solo account cannot approve its own pull request.
+/.github/workflows/  @OWNER
+/.gates/             @OWNER

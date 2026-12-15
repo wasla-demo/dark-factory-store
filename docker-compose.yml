@@ -1,0 +1,26 @@
+services:
+  store:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: sqlite:////data/store.db
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
+      PAYMENT_MAX_CENTS: ${PAYMENT_MAX_CENTS:-500000}
+      SEED_DEMO: ${SEED_DEMO:-1}
+    volumes:
+      - store-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health').read()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  store-data:
