@@ -1,36 +1,15 @@
-From 93e7ddb80d5644a54ae67a08091271a8414d2cea Mon Sep 17 00:00:00 2001
+From 34abb80debac221ad289c709ba419a09c732c0b3 Mon Sep 17 00:00:00 2001
 From: Dark Factory Demo <demo@example.com>
-Date: Tue, 15 Dec 2026 14:31:15 +0200
+Date: Tue, 15 Dec 2026 14:32:30 +0200
 Subject: [PATCH 1/2] Cart: accept an explicit quantity per line item
 
 ---
- .gates/gates.py      | 9 ++++++++-
  app/routers/cart.py  | 6 +++---
  app/schemas.py       | 1 +
  tests/test_cart.py   | 7 +++++++
  tests/test_orders.py | 3 +--
- 5 files changed, 20 insertions(+), 6 deletions(-)
+ 4 files changed, 12 insertions(+), 5 deletions(-)
 
-diff --git a/.gates/gates.py b/.gates/gates.py
-index 846c5b9..e3d4b44 100644
---- a/.gates/gates.py
-+++ b/.gates/gates.py
-@@ -149,7 +149,14 @@ def stage_secrets() -> StageResult:
-     if code == 0:
-         tracked = [row for row in out.splitlines() if row.strip()]
-     else:
--        skip_dirs = {".git", ".holdout", "__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache"}
-+        skip_dirs = {
-+            ".git",
-+            ".holdout",
-+            "__pycache__",
-+            ".ruff_cache",
-+            ".mypy_cache",
-+            ".pytest_cache",
-+        }
-         for path in ROOT.rglob("*"):
-             if not path.is_file():
-                 continue
 diff --git a/app/routers/cart.py b/app/routers/cart.py
 index 0a4e947..5cc350b 100644
 --- a/app/routers/cart.py

@@ -1,6 +1,6 @@
-From 7fd2121a3b19815fd75d21cd0ac6f37e10e2829b Mon Sep 17 00:00:00 2001
+From 665c840a5ec267d963c9b4fcd0c33eb21f6863bb Mon Sep 17 00:00:00 2001
 From: Dark Factory Demo <demo@example.com>
-Date: Tue, 15 Dec 2026 14:31:35 +0200
+Date: Tue, 15 Dec 2026 14:32:40 +0200
 Subject: [PATCH 2/2] Cart: accumulate repeat adds and count units in line
  totals
 
