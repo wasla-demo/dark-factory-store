@@ -44,8 +44,7 @@ def test_order_can_be_read_back(client, product):
 
 
 def test_cannot_buy_more_than_stock(client, product):
-    for _ in range(11):
-        client.post("/cart/items", json={"product_id": product["id"]})
+    client.post("/cart/items", json={"product_id": product["id"], "quantity": 11})
 
     response = client.post("/orders/checkout", json={"card_token": "tok_ok_visa"})
     assert response.status_code == 409

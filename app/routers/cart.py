@@ -28,7 +28,7 @@ def build_cart(db: Session, cart_id: str) -> CartOut:
             name=item.product.name,
             unit_price_cents=item.product.price_cents,
             quantity=item.quantity,
-            line_total_cents=item.product.price_cents * item.quantity,
+            line_total_cents=item.product.price_cents,
         )
         for item in items
     ]
@@ -60,9 +60,9 @@ def add_item(
         )
     )
     if item is None:
-        db.add(CartItem(cart_id=cart_id, product_id=payload.product_id, quantity=1))
+        db.add(CartItem(cart_id=cart_id, product_id=payload.product_id, quantity=payload.quantity))
     else:
-        item.quantity += 1
+        item.quantity = payload.quantity
     db.commit()
     return build_cart(db, cart_id)
 

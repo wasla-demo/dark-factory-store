@@ -45,3 +45,10 @@ def test_carts_are_separate(client, product):
     client.post("/cart/items", json={"product_id": product["id"]}, headers={"X-Cart-Id": "alice"})
     response = client.get("/cart", headers={"X-Cart-Id": "bob"})
     assert response.json()["items"] == []
+
+
+def test_add_item_with_quantity(client, product):
+    response = client.post("/cart/items", json={"product_id": product["id"], "quantity": 3})
+    assert response.status_code == 201
+    body = response.json()
+    assert body["items"][0]["quantity"] == 3

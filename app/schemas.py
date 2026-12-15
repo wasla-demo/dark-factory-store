@@ -22,6 +22,7 @@ class StockIn(BaseModel):
 
 class CartItemIn(BaseModel):
     product_id: int
+    quantity: int = Field(default=1, ge=1, le=99)
 
 
 class CartLine(BaseModel):
