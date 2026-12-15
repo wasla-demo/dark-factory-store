@@ -55,11 +55,17 @@ check that runs on someone else's machine cannot be edited by the code it is che
 | 2 | `lint` | formatting and obvious mistakes | `ruff check` + `ruff format --check` |
 | 3 | `types` | the annotations hold | `mypy` |
 | 4 | `unit` | the visible tests pass | `pytest tests` |
-| 5 | `holdout` | the private acceptance suite passes | `pytest .holdout/tests` |
-| 6 | `build` | the image builds and the container serves `/health` | `docker build`, `docker run`, HTTP poll |
+| 5 | `build` | the image builds, the container boots, `/health` answers | `docker build`, `docker run -p <free port>:8000`, HTTP poll |
+| 6 | `holdout` | the private acceptance suite passes against that container | `pytest .holdout/tests` with `STORE_BASE_URL` |
 
 Two deliberate choices:
 
+- **The acceptance suite is black box.** It imports nothing from this repo: no `TestClient`, no
+  `app.main`, no database session. It is an HTTP client with a base URL, so it sees exactly what a
+  shopper sees, it cannot be fooled by reaching into the app's own state, and it can run against
+  anything that speaks the API. Test data is created through the public admin API with fresh SKUs,
+  and every test uses its own cart id, so the suite never needs to reset a database. That is why
+  stage 5 starts the container and stage 6 talks to it over a real port.
 - **The holdout stage fails when the suite is missing.** It never skips. A skip is a green light
   an agent can give itself by deleting a folder, so the gate fails closed instead.
 - **The gate exits non-zero on any failure and writes `.gates/report.json`**, which the workflow
@@ -67,9 +73,10 @@ Two deliberate choices:
 
 ### What runs when, and what it costs
 
-A pull request runs all six stages. A push to `main` runs only the four fast ones (`secrets`,
-`lint`, `types`, `unit`), because `main` only ever receives code a pull request already proved;
-re-cloning the private suite and rebuilding the image there would only spend minutes.
+A pull request runs all six stages, which means it really does build the image, boot the container
+and drive the private suite over HTTP against it. A push to `main` runs only the four fast ones
+(`secrets`, `lint`, `types`, `unit`), because `main` only ever receives code a pull request already
+proved; re-cloning the private suite and rebuilding the image there would only spend minutes.
 
 Caching: `setup-python` caches the pip downloads against `requirements*.txt`, `buildx` keeps the
 docker layers in the Actions cache (`--cache-from type=gha`), and `.mypy_cache` / `.ruff_cache`
@@ -87,8 +94,11 @@ Run it locally:
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 git clone https://github.com/<owner>/dark-factory-holdout.git .holdout   # only if you have access
-python .gates/gates.py                       # all six
-python .gates/gates.py --only secrets,lint,types,unit   # skip docker
+python .gates/gates.py                       # all six: builds the image, boots it, runs the suite over HTTP
+python .gates/gates.py --only secrets,lint,types,unit   # no docker needed
+
+# already have a store running? point the black-box suite at it
+python .gates/gates.py --only holdout --base-url http://127.0.0.1:8000
 ```
 
 ---
