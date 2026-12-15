@@ -1,0 +1,174 @@
+# dark-factory-store
+
+A deliberately small online store, and the shape of the loop that lets a coding agent work on
+it all day without ever being trusted with the decision to ship.
+
+Store: FastAPI + SQLAlchemy, SQLite by default (Postgres optional), products, cart, one checkout,
+one payment method, an admin who adds products. About 900 lines including tests. The point is not
+the store. The point is where the tests and the gate live.
+
+---
+
+## Where everything physically lives
+
+This is the part worth reading twice, because it is the whole design.
+
+| Thing | Lives in | Who can read it | Who can change it |
+| --- | --- | --- | --- |
+| Store code, visible tests (`tests/`), gate runner (`.gates/gates.py`), workflow (`.github/workflows/gates.yml`) | this repo, on GitHub | anyone with repo access, including the coding agent | the coding agent, in a pull request |
+| Acceptance tests (`tests/test_acceptance_*.py`) | **`dark-factory-holdout`, a separate PRIVATE repo** | only identities holding a token for it | you, by hand |
+| The token that reads the holdout repo | **GitHub Actions secret `HOLDOUT_TOKEN`** in this repo | GitHub, at workflow runtime | you, in Settings > Secrets |
+| The coding agent's own credentials | a fine-grained PAT scoped to **this repo only** | the agent, on your machine | you |
+
+### Why a folder on your own disk is not hidden
+
+You asked the right question, so here is the direct answer: a directory like `acceptance/` inside
+your project is not a boundary at all. Claude Code runs as you, with your file permissions and
+your shell. Anything you can `cat`, it can `cat`. Anything you can move, it can move. It also
+reads your `.git` directory, your shell history and any token you exported into that shell. So a
+"hidden" folder on disk is hidden only by convention, and convention is not a control: the same
+model that is writing the feature is also deciding what to look at, and one `ls -R` ends it.
+
+The separation in this repo is not a folder. It is **credentials plus a different machine**:
+
+- The acceptance tests are in another repository, and the coding agent's token has no access to
+  that repository. It cannot clone it, and it cannot read it in the GitHub UI.
+- CI clones the holdout repo inside GitHub's runner, using a secret the agent never sees. Actions
+  secrets are write-only: after you save one, GitHub will not show you the value again, and no
+  workflow step can print it.
+- The gate runs on GitHub's machine, not on yours. So the agent's local environment, its
+  permissions, and whatever it has on disk do not reach the judge.
+
+A folder can be deleted, edited, skipped or "temporarily" commented out by the same agent whose
+work is being judged. A repository it cannot authenticate to cannot be touched at all, and a
+check that runs on someone else's machine cannot be edited by the code it is checking.
+
+---
+
+## The six gates
+
+`.gates/gates.py` runs six stages. No LLM anywhere: same input, same verdict, every time.
+
+| # | stage | what it proves | how |
+| --- | --- | --- | --- |
+| 1 | `secrets` | no credential is committed, the holdout suite is not committed, `.holdout/` is gitignored | regex tripwires + `git ls-files` |
+| 2 | `lint` | formatting and obvious mistakes | `ruff check` + `ruff format --check` |
+| 3 | `types` | the annotations hold | `mypy` |
+| 4 | `unit` | the visible tests pass | `pytest tests` |
+| 5 | `holdout` | the private acceptance suite passes | `pytest .holdout/tests` |
+| 6 | `build` | the image builds and the container serves `/health` | `docker build`, `docker run`, HTTP poll |
+
+Two deliberate choices:
+
+- **The holdout stage fails when the suite is missing.** It never skips. A skip is a green light
+  an agent can give itself by deleting a folder, so the gate fails closed instead.
+- **The gate exits non-zero on any failure and writes `.gates/report.json`**, which the workflow
+  uploads as an artifact. The PR comment you read later is that file, not a model's opinion.
+
+Run it locally:
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+git clone https://github.com/<owner>/dark-factory-holdout.git .holdout   # only if you have access
+python .gates/gates.py                       # all six
+python .gates/gates.py --only secrets,lint,types,unit   # skip docker
+```
+
+---
+
+## The demo pull request
+
+`feature/cart-quantity` adds an explicit `quantity` to add-to-cart. The first commit passes all 23
+visible tests and fails the gate: the acceptance suite catches that adding the same product twice
+now overwrites the line instead of accumulating it, and that line totals stopped counting units.
+The second commit fixes both. The check on that PR goes red, then green, and the PR is left open
+for you to merge.
+
+Read the red run's log to see exactly which scenario failed and what it expected. That log is the
+argument for the whole design: the agent's own tests were green, and the thing that caught it was
+a test it could not see.
+
+---
+
+## Run the store
+
+```bash
+docker compose up --build          # http://localhost:8000/docs
+docker compose -f docker-compose.yml -f compose.postgres.yml up --build   # Postgres instead
+```
+
+```bash
+curl -s localhost:8000/products
+curl -s -X POST localhost:8000/cart/items -H 'content-type: application/json' \
+     -d '{"product_id": 1, "quantity": 2}'
+curl -s -X POST localhost:8000/orders/checkout -H 'content-type: application/json' \
+     -d '{"card_token": "tok_ok_visa"}'
+curl -s -X POST localhost:8000/admin/products -H 'content-type: application/json' \
+     -H "X-Admin-Token: ${ADMIN_TOKEN:-dev-admin-token}" \
+     -d '{"sku": "NEW-01", "name": "New thing", "price_cents": 500, "stock": 10}'
+```
+
+Payment is deterministic and offline: `tok_declined` always declines, any other token is approved
+unless the amount exceeds `PAYMENT_MAX_CENTS`. That is what makes the acceptance suite able to test
+the decline path without a payment provider.
+
+---
+
+## Copy the pattern into your project
+
+1. **Two repos.** Your project, and `<project>-holdout`, private, containing only acceptance tests.
+2. **Two tokens, two scopes.** A fine-grained PAT for the coding agent: contents and pull requests
+   on the project repo, nothing else. A second fine-grained PAT for CI: read-only on the holdout
+   repo. Different tokens, different scopes. This is the load-bearing step; everything else is
+   detail.
+3. **The secret.** Save the CI token as `HOLDOUT_TOKEN` in the project repo's Actions secrets. Never
+   in a file, never in chat, never in the workflow.
+4. **The gate.** Copy `.gates/gates.py`, keep the six stages, keep "missing holdout = fail".
+5. **The workflow.** Copy `.github/workflows/gates.yml`. The second `actions/checkout` step is the
+   one that matters: it pulls the private repo into `.holdout` with that token.
+6. **Protect main.** Require the `gates` check, require a pull request, no direct pushes, no force
+   pushes. `scripts/protect-main.sh` does it.
+7. **Give the agent a work order, not a goal.** "Make the gate green" is the instruction. It can
+   read the gate's failure output; it cannot read the test.
+8. **You merge.** That is the only step in the loop that a human keeps, and it is the point.
+
+---
+
+## What this does not protect you from
+
+Being straight about the limits, because a loop you trust for the wrong reason is worse than none:
+
+- **The agent can edit the gate in the same PR.** The workflow refuses any PR that touches
+  `.gates/` or `.github/workflows/`, and the required check pins the check name, so removing the
+  job leaves the PR blocked. But an agent that edits the workflow *and* keeps a job named `gates`
+  can fake a pass. Closing that needs a path ruleset with a second reviewer (a second GitHub
+  account, or an org team). Solo, the honest statement is: the gate stops mistakes and laziness,
+  not a determined adversary who owns your workflow files.
+- **The holdout suite is only as good as its scenarios.** It is your specification in executable
+  form. Tests that only restate the visible ones buy you nothing.
+- **Nothing here reviews design.** The gate says "the behaviour I wrote down still holds". It does
+  not say "this is the right feature".
+- **Secrets in CI are readable by anything the workflow runs.** If a PR's code runs in the same job
+  as the secret, that code could read it. This workflow never executes PR-supplied scripts before
+  the holdout checkout, and the runner is ephemeral, but do not add steps that run untrusted code
+  ahead of the secret.
+
+---
+
+## Layout
+
+```
+app/
+  main.py            FastAPI app, /health
+  models.py          Product, CartItem, Order, OrderItem
+  schemas.py         request/response models
+  payment.py         the one payment method, deterministic
+  routers/           products, cart, orders, admin
+  seed.py            demo catalog when SEED_DEMO=1
+tests/               visible tests: what the agent is allowed to read
+.gates/gates.py      the six deterministic stages
+.github/workflows/   gates.yml, the required check
+scripts/             setup-github.sh, protect-main.sh
+docs/                security-model.md, the longer version of the table above
+```
