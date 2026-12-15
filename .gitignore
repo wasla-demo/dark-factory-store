@@ -9,6 +9,7 @@ venv/
 *.sqlite3
 .env
 .gates/report.json
+.gates/gate-status.json
 .gates/last-run/
 # the private acceptance suite is cloned here by CI, never committed
 .holdout/
