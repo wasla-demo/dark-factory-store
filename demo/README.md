@@ -7,6 +7,10 @@ The demo is two commits on one branch, so the pull request shows a red check and
 | `0001-Cart-accept-an-explicit-quantity-per-line-item.patch` | the feature, written the way an agent writes it: its own tests pass | **red** on 6 holdout scenarios |
 | `0002-Cart-accumulate-repeat-adds-and-count-units-in-line-.patch` | the fix, 2 lines in `app/routers/cart.py` plus a new visible test | **green**, 24 visible + 11 holdout |
 
+The private suite runs black box: the gate builds the image, starts the container, waits for
+`/health` and drives the acceptance tests over HTTP against it, so what fails is the built artefact
+and not a function the agent could have stubbed.
+
 `scripts/make-demo-pr.sh` applies both, pushes, opens the PR and waits on the checks. To do it by
 hand:
 

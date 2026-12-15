@@ -55,15 +55,38 @@ check that runs on someone else's machine cannot be edited by the code it is che
 | 2 | `lint` | formatting and obvious mistakes | `ruff check` + `ruff format --check` |
 | 3 | `types` | the annotations hold | `mypy` |
 | 4 | `unit` | the visible tests pass | `pytest tests` |
-| 5 | `holdout` | the private acceptance suite passes | `pytest .holdout/tests` |
-| 6 | `build` | the image builds and the container serves `/health` | `docker build`, `docker run`, HTTP poll |
+| 5 | `build` | the image builds, the container boots, `/health` answers | `docker build`, `docker run -p <free port>:8000`, HTTP poll |
+| 6 | `holdout` | the private acceptance suite passes against that container | `pytest .holdout/tests` with `STORE_BASE_URL` |
 
 Two deliberate choices:
 
+- **The acceptance suite is black box.** It imports nothing from this repo: no `TestClient`, no
+  `app.main`, no database session. It is an HTTP client with a base URL, so it sees exactly what a
+  shopper sees, it cannot be fooled by reaching into the app's own state, and it can run against
+  anything that speaks the API. Test data is created through the public admin API with fresh SKUs,
+  and every test uses its own cart id, so the suite never needs to reset a database. That is why
+  stage 5 starts the container and stage 6 talks to it over a real port.
 - **The holdout stage fails when the suite is missing.** It never skips. A skip is a green light
   an agent can give itself by deleting a folder, so the gate fails closed instead.
 - **The gate exits non-zero on any failure and writes `.gates/report.json`**, which the workflow
   uploads as an artifact. The PR comment you read later is that file, not a model's opinion.
+
+### What runs when, and what it costs
+
+A pull request runs all six stages, which means it really does build the image, boot the container
+and drive the private suite over HTTP against it. A push to `main` runs only the four fast ones
+(`secrets`, `lint`, `types`, `unit`), because `main` only ever receives code a pull request already
+proved; re-cloning the private suite and rebuilding the image there would only spend minutes.
+
+Caching: `setup-python` caches the pip downloads against `requirements*.txt`, `buildx` keeps the
+docker layers in the Actions cache (`--cache-from type=gha`), and `.mypy_cache` / `.ruff_cache`
+are restored between runs. Concurrency is per branch with `cancel-in-progress`, so pushing twice
+in a row cancels the first run instead of paying for both.
+
+Changing the gate itself is a human act: the workflow fails any pull request that touches
+`.gates/` or `.github/workflows/`, unless that pull request carries the `gate-change-approved`
+label, which only someone with write access can add. That is also how this repo's own cost-control
+change to the workflow was landed.
 
 Run it locally:
 
@@ -71,8 +94,11 @@ Run it locally:
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 git clone https://github.com/<owner>/dark-factory-holdout.git .holdout   # only if you have access
-python .gates/gates.py                       # all six
-python .gates/gates.py --only secrets,lint,types,unit   # skip docker
+python .gates/gates.py                       # all six: builds the image, boots it, runs the suite over HTTP
+python .gates/gates.py --only secrets,lint,types,unit   # no docker needed
+
+# already have a store running? point the black-box suite at it
+python .gates/gates.py --only holdout --base-url http://127.0.0.1:8000
 ```
 
 ---
@@ -140,11 +166,12 @@ the decline path without a payment provider.
 Being straight about the limits, because a loop you trust for the wrong reason is worse than none:
 
 - **The agent can edit the gate in the same PR.** The workflow refuses any PR that touches
-  `.gates/` or `.github/workflows/`, and the required check pins the check name, so removing the
-  job leaves the PR blocked. But an agent that edits the workflow *and* keeps a job named `gates`
-  can fake a pass. Closing that needs a path ruleset with a second reviewer (a second GitHub
-  account, or an org team). Solo, the honest statement is: the gate stops mistakes and laziness,
-  not a determined adversary who owns your workflow files.
+  `.gates/` or `.github/workflows/` unless the PR carries the `gate-change-approved` label, and the
+  required check pins the check name, so removing the job leaves the PR blocked. But an agent that
+  edits the workflow *and* keeps a job named `gates` can fake a pass. Closing that needs a path
+  ruleset with a second reviewer (a second GitHub account, or an org team). Solo, the honest
+  statement is: the gate stops mistakes and laziness, not a determined adversary who owns your
+  workflow files.
 - **The holdout suite is only as good as its scenarios.** It is your specification in executable
   form. Tests that only restate the visible ones buy you nothing.
 - **Nothing here reviews design.** The gate says "the behaviour I wrote down still holds". It does

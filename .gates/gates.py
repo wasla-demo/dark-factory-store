@@ -8,11 +8,14 @@
 
 Exit code 0 only when every stage that ran passed. A skipped stage is not a pass.
 
-Stage 5 (holdout) is the one the coding agent cannot read: it runs the private
-acceptance suite that CI clones into .holdout/. Locally that directory will be
-missing, and the stage then FAILS on purpose. Never turn a missing holdout suite
-into a skip: a skip is a green light the agent could give itself by deleting a
-folder.
+Stage 5 (build) builds the image and leaves the container running. Stage 6
+(holdout) is the one the coding agent cannot read: it runs the private acceptance
+suite that CI clones into .holdout/, over HTTP, against that container. The suite
+imports nothing from this repo, so it can only see what a real client sees.
+
+Locally the .holdout directory will be missing, and the stage then FAILS on
+purpose. Never turn a missing holdout suite into a skip: a skip is a green light
+the agent could give itself by deleting a folder.
 """
 
 from __future__ import annotations
@@ -21,7 +24,9 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,7 +42,10 @@ REPORT_PATH = ROOT / ".gates" / "report.json"
 HOLDOUT_DIR = Path(os.environ.get("HOLDOUT_DIR", ROOT / ".holdout"))
 IMAGE_TAG = "dark-factory-store:gate"
 CONTAINER_NAME = "dark-factory-store-gate"
-HEALTH_URL = "http://127.0.0.1:18080/health"
+DEFAULT_PORT = int(os.environ.get("GATE_PORT", "18080"))
+
+# What the build stage started, so the holdout stage can talk to it over HTTP.
+RUNTIME: dict[str, str | None] = {"base_url": None, "admin_token": None, "container": None}
 
 
 @dataclass
@@ -53,8 +61,14 @@ class StageResult:
 # --------------------------------------------------------------------------- helpers
 
 
-def run(cmd: list[str], timeout: int = 600, cwd: Path = ROOT) -> tuple[int, str]:
+def run(
+    cmd: list[str],
+    timeout: int = 600,
+    cwd: Path = ROOT,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str]:
     env = dict(os.environ)
+    env.update(extra_env or {})
     env["PYTHONPATH"] = str(ROOT)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
@@ -289,6 +303,22 @@ def stage_holdout() -> StageResult:
             ),
         )
 
+    base_url = RUNTIME.get("base_url") or os.environ.get("STORE_BASE_URL")
+    if not base_url:
+        return StageResult(
+            "holdout",
+            "fail",
+            time.time() - started,
+            "the application is not running",
+            (
+                "The acceptance suite is black box: it imports nothing and talks HTTP to a store.\n"
+                "Run the build stage first (it builds the image and boots the container), or\n"
+                "point this stage at an instance that is already running:\n"
+                "  python .gates/gates.py --only holdout --base-url http://127.0.0.1:8000\n"
+                "This stage fails instead of skipping."
+            ),
+        )
+
     xml = Path(tempfile.gettempdir()) / "gate-holdout.xml"
     code, out = run(
         [
@@ -303,6 +333,12 @@ def stage_holdout() -> StageResult:
             f"--junitxml={xml}",
         ],
         timeout=900,
+        extra_env={
+            "STORE_BASE_URL": str(base_url),
+            "STORE_ADMIN_TOKEN": str(
+                RUNTIME.get("admin_token") or os.environ.get("STORE_ADMIN_TOKEN", "dev-admin-token")
+            ),
+        },
     )
     seconds = time.time() - started
     counts = pytest_counts(xml)
@@ -316,17 +352,39 @@ def stage_holdout() -> StageResult:
             "A skipped acceptance test is not a pass.",
         )
     if code == 0:
-        return StageResult("holdout", "pass", seconds, summary)
+        return StageResult("holdout", "pass", seconds, f"{summary} against {base_url}")
     return StageResult(
         "holdout",
         "fail",
         seconds,
-        summary or "acceptance suite failed",
+        f"{summary or 'acceptance suite failed'} against {base_url}",
         tail(out, 60),
     )
 
 
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_for_health(url: str, seconds: int = 60) -> tuple[bool, str]:
+    deadline = time.time() + seconds
+    body = ""
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                body = response.read().decode()
+                if response.status == 200 and '"status":"ok"' in body.replace(" ", ""):
+                    return True, body
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            pass
+        time.sleep(1)
+    return False, body
+
+
 def stage_build() -> StageResult:
+    """Build the image and leave the container running for the holdout stage."""
     started = time.time()
     if shutil.which("docker") is None:
         return StageResult(
@@ -335,14 +393,35 @@ def stage_build() -> StageResult:
             0.0,
             "docker is not installed",
             "This stage builds the image and boots the container. Install docker, or run the "
-            "other stages with --only secrets,lint,types,unit,holdout.",
+            "other stages with --only secrets,lint,types,unit.",
         )
 
-    code, out = run(["docker", "build", "-t", IMAGE_TAG, "."], timeout=900)
+    build_cmd = ["docker", "build", "-t", IMAGE_TAG, "."]
+    if os.environ.get("GATE_DOCKER_CACHE") == "gha":
+        # Layer cache lives in the Actions cache service. The workflow sets up buildx first;
+        # locally this flag is unset and a plain docker build runs.
+        build_cmd = [
+            "docker",
+            "buildx",
+            "build",
+            "--load",
+            "--cache-from",
+            "type=gha",
+            "--cache-to",
+            "type=gha,mode=max",
+            "-t",
+            IMAGE_TAG,
+            ".",
+        ]
+
+    code, out = run(build_cmd, timeout=900)
     if code != 0:
         return StageResult("build", "fail", time.time() - started, "docker build failed", tail(out))
 
-    run(["docker", "rm", "-f", CONTAINER_NAME])
+    teardown()
+    port = DEFAULT_PORT if os.environ.get("GATE_PORT") else free_port()
+    admin_token = secrets.token_hex(16)
+    os.environ["ADMIN_TOKEN"] = admin_token  # `docker run -e ADMIN_TOKEN` forwards it by name
     code, out = run(
         [
             "docker",
@@ -351,11 +430,11 @@ def stage_build() -> StageResult:
             "--name",
             CONTAINER_NAME,
             "-p",
-            "18080:8000",
+            f"{port}:8000",
             "-e",
             "DATABASE_URL=sqlite:////tmp/gate.db",
             "-e",
-            "ADMIN_TOKEN=gate-admin-token",
+            "ADMIN_TOKEN",
             IMAGE_TAG,
         ],
         timeout=120,
@@ -363,26 +442,20 @@ def stage_build() -> StageResult:
     if code != 0:
         return StageResult("build", "fail", time.time() - started, "docker run failed", tail(out))
 
-    healthy = False
-    body = ""
-    try:
-        for _ in range(30):
-            time.sleep(1)
-            try:
-                with urllib.request.urlopen(HEALTH_URL, timeout=2) as response:
-                    body = response.read().decode()
-                    healthy = response.status == 200 and '"status":"ok"' in body.replace(" ", "")
-                if healthy:
-                    break
-            except (urllib.error.URLError, ConnectionError, TimeoutError):
-                continue
-    finally:
-        logs_code, logs = run(["docker", "logs", CONTAINER_NAME], timeout=60)
-        run(["docker", "rm", "-f", CONTAINER_NAME], timeout=60)
+    base_url = f"http://127.0.0.1:{port}"
+    RUNTIME.update(base_url=base_url, admin_token=admin_token, container=CONTAINER_NAME)
 
+    healthy, body = wait_for_health(f"{base_url}/health")
     seconds = time.time() - started
     if healthy:
-        return StageResult("build", "pass", seconds, f"image built, container served {body}")
+        return StageResult(
+            "build",
+            "pass",
+            seconds,
+            f"image built, container up on {port}, /health answered {body}",
+        )
+
+    logs_code, logs = run(["docker", "logs", CONTAINER_NAME], timeout=60)
     return StageResult(
         "build",
         "fail",
@@ -392,15 +465,24 @@ def stage_build() -> StageResult:
     )
 
 
+def teardown() -> None:
+    container = RUNTIME.get("container")
+    if container:
+        run(["docker", "rm", "-f", str(container)], timeout=60)
+    RUNTIME.update(base_url=None, admin_token=None, container=None)
+
+
 STAGES = {
     "secrets": stage_secrets,
     "lint": stage_lint,
     "types": stage_types,
     "unit": stage_unit,
-    "holdout": stage_holdout,
     "build": stage_build,
+    "holdout": stage_holdout,
 }
-ORDER = ["secrets", "lint", "types", "unit", "holdout", "build"]
+# build runs before holdout: the build stage is what starts the container the
+# black-box acceptance suite talks to.
+ORDER = ["secrets", "lint", "types", "unit", "build", "holdout"]
 
 
 # --------------------------------------------------------------------------- main
@@ -416,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", help="comma separated stage names")
     parser.add_argument("--list", action="store_true", help="list stage names and exit")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    parser.add_argument(
+        "--base-url",
+        help="run the black-box acceptance suite against an instance that is already running, "
+        "instead of the container the build stage starts",
+    )
     args = parser.parse_args(argv)
 
     if args.list:
@@ -430,20 +517,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"unknown stage(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
 
+    if args.base_url:
+        RUNTIME["base_url"] = args.base_url
+        RUNTIME["admin_token"] = os.environ.get("STORE_ADMIN_TOKEN", "dev-admin-token")
+
     sha = git_sha()
     print(f"GATE dark-factory-store @ {sha}")
     print(f"     stages: {', '.join(selected)}")
     print("")
 
     results: list[StageResult] = []
-    for name in selected:
-        result = STAGES[name]()
-        results.append(result)
-        print(f"[{result.status.upper():^4}] {name:<8} {result.seconds:6.1f}s  {result.summary}")
-        if result.status == "fail" and result.output:
-            for row in result.output.splitlines():
-                print(f"         | {row}")
-            print("")
+    try:
+        for name in selected:
+            result = STAGES[name]()
+            results.append(result)
+            print(
+                f"[{result.status.upper():^4}] {name:<8} {result.seconds:6.1f}s  {result.summary}"
+            )
+            if result.status == "fail" and result.output:
+                for row in result.output.splitlines():
+                    print(f"         | {row}")
+                print("")
+    finally:
+        teardown()
 
     failed = [result for result in results if result.status == "fail"]
     skipped = [result for result in results if result.status == "skipped"]

@@ -8,9 +8,27 @@ name: gates
 # shows the value again, and a pull request from a fork does not receive it.
 # The coding agent's own GitHub credentials are scoped to this repo, so it
 # cannot read that repository either.
+#
+# Cost control, on purpose:
+#   * a pull request runs all six stages; a push to main runs only the four fast
+#     ones, because main only ever receives code a pull request already proved
+#     (the holdout clone and the docker build are the expensive parts)
+#
+# The gate itself builds the image, boots the container on a free port, waits for
+# /health, runs the private acceptance suite against it over HTTP, and removes the
+# container. The suite imports nothing from this repo, so what it tests is the
+# built artefact, not a function the agent could have stubbed.
+#   * pip downloads are cached by setup-python, docker layers by buildx in the
+#     Actions cache, and mypy/ruff keep their own caches
+#   * a new push to the same branch cancels the run in flight
+#
+# Changing the gate itself needs a human: this workflow fails any pull request
+# that touches .gates/ or .github/workflows/, unless the pull request carries the
+# label `gate-change-approved`, which only someone with write access can add.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
 
@@ -18,8 +36,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: gates-${{ github.ref }}
+  group: gates-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
 
 jobs:
   gates:
@@ -35,8 +56,22 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Cache mypy and ruff
+        uses: actions/cache@v4
+        with:
+          path: |
+            .mypy_cache
+            .ruff_cache
+          key: ${{ runner.os }}-mypy-ruff-${{ hashFiles('requirements-dev.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-mypy-ruff-${{ hashFiles('requirements-dev.txt') }}-
+            ${{ runner.os }}-mypy-ruff-
 
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
@@ -48,14 +83,22 @@ jobs:
           base="origin/${{ github.base_ref }}"
           git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${{ github.base_ref }}"
           changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows)"
-          if [ -n "$changed" ]; then
-            echo "::error::This pull request edits the gate itself:"
-            echo "$changed"
-            echo "A change to the gate needs a human to land it separately, not a green check it wrote for itself."
-            exit 1
+          if [ -z "$changed" ]; then
+            echo "gate files untouched by this pull request"
+            exit 0
           fi
+          if [ "${{ contains(github.event.pull_request.labels.*.name, 'gate-change-approved') }}" = "true" ]; then
+            echo "::notice::This pull request edits the gate itself and carries the gate-change-approved label:"
+            echo "$changed"
+            exit 0
+          fi
+          echo "::error::This pull request edits the gate itself:"
+          echo "$changed"
+          echo "A change to the gate needs a human. Remove it from this pull request, or ask the owner to label it gate-change-approved."
+          exit 1
 
       - name: Fail closed when the holdout token is missing
+        if: github.event_name == 'pull_request'
         env:
           HOLDOUT_TOKEN: ${{ secrets.HOLDOUT_TOKEN }}
         run: |
@@ -67,14 +110,34 @@ jobs:
           fi
 
       - name: Check out the private acceptance suite
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/dark-factory-holdout
           token: ${{ secrets.HOLDOUT_TOKEN }}
           path: .holdout
 
+      - name: Set up docker buildx with the Actions layer cache
+        if: github.event_name == 'pull_request'
+        uses: docker/setup-buildx-action@v3
+
       - name: Run the gate
-        run: python .gates/gates.py
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GATE_DOCKER_CACHE: ${{ github.event_name == 'pull_request' && 'gha' || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "pull request: all six stages"
+            python .gates/gates.py
+          else
+            echo "push to main: fast stages only, the pull request already ran all six"
+            python .gates/gates.py --only secrets,lint,types,unit
+          fi
+
+      - name: Tear the container down
+        if: always()
+        run: docker rm -f dark-factory-store-gate || true
 
       - name: Keep the gate report
         if: always()
