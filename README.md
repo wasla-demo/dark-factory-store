@@ -65,6 +65,22 @@ Two deliberate choices:
 - **The gate exits non-zero on any failure and writes `.gates/report.json`**, which the workflow
   uploads as an artifact. The PR comment you read later is that file, not a model's opinion.
 
+### What runs when, and what it costs
+
+A pull request runs all six stages. A push to `main` runs only the four fast ones (`secrets`,
+`lint`, `types`, `unit`), because `main` only ever receives code a pull request already proved;
+re-cloning the private suite and rebuilding the image there would only spend minutes.
+
+Caching: `setup-python` caches the pip downloads against `requirements*.txt`, `buildx` keeps the
+docker layers in the Actions cache (`--cache-from type=gha`), and `.mypy_cache` / `.ruff_cache`
+are restored between runs. Concurrency is per branch with `cancel-in-progress`, so pushing twice
+in a row cancels the first run instead of paying for both.
+
+Changing the gate itself is a human act: the workflow fails any pull request that touches
+`.gates/` or `.github/workflows/`, unless that pull request carries the `gate-change-approved`
+label, which only someone with write access can add. That is also how this repo's own cost-control
+change to the workflow was landed.
+
 Run it locally:
 
 ```bash
@@ -140,11 +156,12 @@ the decline path without a payment provider.
 Being straight about the limits, because a loop you trust for the wrong reason is worse than none:
 
 - **The agent can edit the gate in the same PR.** The workflow refuses any PR that touches
-  `.gates/` or `.github/workflows/`, and the required check pins the check name, so removing the
-  job leaves the PR blocked. But an agent that edits the workflow *and* keeps a job named `gates`
-  can fake a pass. Closing that needs a path ruleset with a second reviewer (a second GitHub
-  account, or an org team). Solo, the honest statement is: the gate stops mistakes and laziness,
-  not a determined adversary who owns your workflow files.
+  `.gates/` or `.github/workflows/` unless the PR carries the `gate-change-approved` label, and the
+  required check pins the check name, so removing the job leaves the PR blocked. But an agent that
+  edits the workflow *and* keeps a job named `gates` can fake a pass. Closing that needs a path
+  ruleset with a second reviewer (a second GitHub account, or an org team). Solo, the honest
+  statement is: the gate stops mistakes and laziness, not a determined adversary who owns your
+  workflow files.
 - **The holdout suite is only as good as its scenarios.** It is your specification in executable
   form. Tests that only restate the visible ones buy you nothing.
 - **Nothing here reviews design.** The gate says "the behaviour I wrote down still holds". It does

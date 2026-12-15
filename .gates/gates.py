@@ -338,7 +338,25 @@ def stage_build() -> StageResult:
             "other stages with --only secrets,lint,types,unit,holdout.",
         )
 
-    code, out = run(["docker", "build", "-t", IMAGE_TAG, "."], timeout=900)
+    build_cmd = ["docker", "build", "-t", IMAGE_TAG, "."]
+    if os.environ.get("GATE_DOCKER_CACHE") == "gha":
+        # Layer cache lives in the Actions cache service. The workflow sets up buildx first;
+        # locally this flag is unset and a plain docker build runs.
+        build_cmd = [
+            "docker",
+            "buildx",
+            "build",
+            "--load",
+            "--cache-from",
+            "type=gha",
+            "--cache-to",
+            "type=gha,mode=max",
+            "-t",
+            IMAGE_TAG,
+            ".",
+        ]
+
+    code, out = run(build_cmd, timeout=900)
     if code != 0:
         return StageResult("build", "fail", time.time() - started, "docker build failed", tail(out))
 
