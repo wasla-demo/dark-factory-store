@@ -1,0 +1,51 @@
+From 7fd2121a3b19815fd75d21cd0ac6f37e10e2829b Mon Sep 17 00:00:00 2001
+From: Dark Factory Demo <demo@example.com>
+Date: Tue, 15 Dec 2026 14:31:35 +0200
+Subject: [PATCH 2/2] Cart: accumulate repeat adds and count units in line
+ totals
+
+---
+ app/routers/cart.py |  4 ++--
+ tests/test_cart.py  | 10 ++++++++++
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/app/routers/cart.py b/app/routers/cart.py
+index 5cc350b..3babb5f 100644
+--- a/app/routers/cart.py
++++ b/app/routers/cart.py
+@@ -28,7 +28,7 @@ def build_cart(db: Session, cart_id: str) -> CartOut:
+             name=item.product.name,
+             unit_price_cents=item.product.price_cents,
+             quantity=item.quantity,
+-            line_total_cents=item.product.price_cents,
++            line_total_cents=item.product.price_cents * item.quantity,
+         )
+         for item in items
+     ]
+@@ -62,7 +62,7 @@ def add_item(
+     if item is None:
+         db.add(CartItem(cart_id=cart_id, product_id=payload.product_id, quantity=payload.quantity))
+     else:
+-        item.quantity = payload.quantity
++        item.quantity += payload.quantity
+     db.commit()
+     return build_cart(db, cart_id)
+ 
+diff --git a/tests/test_cart.py b/tests/test_cart.py
+index 9fac738..2aad4f4 100644
+--- a/tests/test_cart.py
++++ b/tests/test_cart.py
+@@ -52,3 +52,13 @@ def test_add_item_with_quantity(client, product):
+     assert response.status_code == 201
+     body = response.json()
+     assert body["items"][0]["quantity"] == 3
++    assert body["items"][0]["line_total_cents"] == 750
++
++
++def test_adding_the_same_product_twice_accumulates(client, product):
++    client.post("/cart/items", json={"product_id": product["id"], "quantity": 2})
++    body = client.post("/cart/items", json={"product_id": product["id"]}).json()
++
++    assert len(body["items"]) == 1
++    assert body["items"][0]["quantity"] == 3
++    assert body["total_cents"] == 750
