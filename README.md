@@ -4,7 +4,7 @@ A deliberately small online store, and the shape of the loop that lets a coding 
 it all day without ever being trusted with the decision to ship.
 
 Store: FastAPI + SQLAlchemy, SQLite by default (Postgres optional), products, cart, one checkout,
-one payment method, an admin who adds products. About 900 lines including tests. The point is not
+one payment method, an admin who adds products. About 1,200 lines including tests. The point is not
 the store. The point is where the tests and the gate live.
 
 ---
