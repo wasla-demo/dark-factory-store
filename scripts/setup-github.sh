@@ -55,10 +55,14 @@ Now create two fine-grained tokens at https://github.com/settings/tokens?type=be
                        This one goes in the Actions secret and nowhere else.
 
 TXT
-read -r -p "Press enter when the gates-ci token is on your clipboard... " _
-
-echo "Saving it as HOLDOUT_TOKEN (gh reads it from the prompt, it never touches a file or the history)"
-gh secret set HOLDOUT_TOKEN --repo "$OWNER/$STORE_REPO"
+read -r -s -p "Paste the gates-ci token (input hidden), then press enter: " GATES_CI_TOKEN
+echo
+if [ -z "${GATES_CI_TOKEN}" ]; then
+  echo "no token given, stopping before the secret step" >&2
+  exit 1
+fi
+printf '%s' "$GATES_CI_TOKEN" | gh secret set HOLDOUT_TOKEN --repo "$OWNER/$STORE_REPO"
+unset GATES_CI_TOKEN
 
 echo
 gh secret list --repo "$OWNER/$STORE_REPO"

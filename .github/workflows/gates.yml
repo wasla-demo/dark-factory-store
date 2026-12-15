@@ -45,8 +45,9 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
-          git fetch --depth=1 origin "${{ github.base_ref }}" || true
-          changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- .gates .github/workflows || true)"
+          base="origin/${{ github.base_ref }}"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${{ github.base_ref }}"
+          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows)"
           if [ -n "$changed" ]; then
             echo "::error::This pull request edits the gate itself:"
             echo "$changed"
