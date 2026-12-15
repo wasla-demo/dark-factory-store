@@ -149,7 +149,14 @@ def stage_secrets() -> StageResult:
     if code == 0:
         tracked = [row for row in out.splitlines() if row.strip()]
     else:
-        skip_dirs = {".git", ".holdout", "__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache"}
+        skip_dirs = {
+            ".git",
+            ".holdout",
+            "__pycache__",
+            ".ruff_cache",
+            ".mypy_cache",
+            ".pytest_cache",
+        }
         for path in ROOT.rglob("*"):
             if not path.is_file():
                 continue
