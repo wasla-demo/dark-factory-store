@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Print one GitHub App installation token, and nothing else.
+
+This is what JUDGE_GITHUB_TOKEN_COMMAND points at, so the judge runs it on every
+verdict and reads stdout as the token. A check run can only be created by a
+GitHub App installation token; a personal access token is answered with
+"403 You must authenticate via a GitHub App".
+
+Standard library only: the judge image carries no crypto package and no openssl
+binary, so the RS256 signature over the JWT is done here in plain Python.
+
+Environment:
+  JUDGE_GITHUB_APP_ID                the App's ID, on its General settings page
+  JUDGE_GITHUB_APP_INSTALLATION_ID   the number in /settings/installations/<id>
+  JUDGE_GITHUB_APP_PRIVATE_KEY_FILE  path to the .pem GitHub generated for the App
+
+The key never leaves this host. Nothing is logged: a token on stdout, or a short
+reason on stderr with a non-zero exit, which the judge reports as a failed
+verdict rather than a passed one.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = "https://api.github.com"
+TIMEOUT_SECONDS = 20
+
+# DER prefix of DigestInfo for SHA-256, RFC 8017 section 9.2, note 1.
+SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def die(message: str) -> "None":
+    print(f"mint-installation-token: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def b64url(raw: bytes) -> bytes:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+
+def _tlv(buf: bytes, i: int) -> tuple[int, bytes, int]:
+    tag = buf[i]
+    length = buf[i + 1]
+    i += 2
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(buf[i:i + count], "big")
+        i += count
+    return tag, buf[i:i + length], i + length
+
+
+def _sequence(body: bytes) -> list[tuple[int, bytes]]:
+    items = []
+    i = 0
+    while i < len(body):
+        tag, value, i = _tlv(body, i)
+        items.append((tag, value))
+    return items
+
+
+def load_rsa(pem: str) -> tuple[int, int]:
+    """(modulus, private exponent) from a PKCS#1 or PKCS#8 PEM."""
+    lines = [line for line in pem.strip().splitlines() if line and not line.startswith("-----")]
+    if not lines:
+        raise ValueError("the key file holds no PEM body")
+    try:
+        der = base64.b64decode("".join(lines))
+    except Exception as exc:  # noqa: BLE001 - any decode problem is the same problem
+        raise ValueError(f"the key file is not base64: {exc}") from exc
+    tag, body, _ = _tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("the key file is not a DER SEQUENCE")
+    items = _sequence(body)
+    if items and items[0][0] == 0x02:  # PKCS#1 RSAPrivateKey: version, n, e, d, ...
+        integers = [value for kind, value in items if kind == 0x02]
+    else:  # PKCS#8 PrivateKeyInfo: the PKCS#1 key sits inside an OCTET STRING
+        octets = [value for kind, value in items if kind == 0x04]
+        if not octets:
+            raise ValueError("the key file is neither PKCS#1 nor PKCS#8")
+        integers = [value for kind, value in _sequence(octets[0]) if kind == 0x02]
+    if len(integers) < 4:
+        raise ValueError("the key file is not an RSA private key")
+    modulus = int.from_bytes(integers[1], "big")
+    private_exponent = int.from_bytes(integers[3], "big")
+    return modulus, private_exponent
+
+
+def sign_rs256(signing_input: bytes, modulus: int, private_exponent: int) -> bytes:
+    """RSASSA-PKCS1-v1_5 over SHA-256, RFC 8017 section 8.2.1."""
+    size = (modulus.bit_length() + 7) // 8
+    digest_info = SHA256_DIGEST_INFO + hashlib.sha256(signing_input).digest()
+    padding = size - len(digest_info) - 3
+    if padding < 8:
+        raise ValueError("key is too small for a SHA-256 signature")
+    encoded = b"\x00\x01" + b"\xff" * padding + b"\x00" + digest_info
+    signature = pow(int.from_bytes(encoded, "big"), private_exponent, modulus)
+    return signature.to_bytes(size, "big")
+
+
+def jwt(app_id: str, modulus: int, private_exponent: int) -> str:
+    now = int(time.time())
+    header = {"alg": "RS256", "typ": "JWT"}
+    claims = {"iat": now - 60, "exp": now + 540, "iss": app_id}
+    signing_input = b".".join(
+        b64url(json.dumps(part, separators=(",", ":")).encode()) for part in (header, claims)
+    )
+    return (signing_input + b"." + b64url(sign_rs256(signing_input, modulus, private_exponent))).decode()
+
+
+def main() -> None:
+    wanted = {
+        "JUDGE_GITHUB_APP_ID": os.environ.get("JUDGE_GITHUB_APP_ID", "").strip(),
+        "JUDGE_GITHUB_APP_INSTALLATION_ID": os.environ.get("JUDGE_GITHUB_APP_INSTALLATION_ID", "").strip(),
+        "JUDGE_GITHUB_APP_PRIVATE_KEY_FILE": os.environ.get("JUDGE_GITHUB_APP_PRIVATE_KEY_FILE", "").strip(),
+    }
+    missing = [name for name, value in wanted.items() if not value]
+    if missing:
+        die("not set: " + ", ".join(missing))
+
+    key_file = wanted["JUDGE_GITHUB_APP_PRIVATE_KEY_FILE"]
+    try:
+        with open(key_file, "r", encoding="utf-8") as handle:
+            pem = handle.read()
+    except OSError as exc:
+        die(f"cannot read {key_file}: {exc.strerror or exc}")
+    try:
+        modulus, private_exponent = load_rsa(pem)
+        assertion = jwt(wanted["JUDGE_GITHUB_APP_ID"], modulus, private_exponent)
+    except ValueError as exc:
+        die(f"{key_file}: {exc}")
+
+    installation = wanted["JUDGE_GITHUB_APP_INSTALLATION_ID"]
+    request = urllib.request.Request(
+        f"{API}/app/installations/{installation}/access_tokens", data=b"{}", method="POST"
+    )
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Authorization", f"Bearer {assertion}")
+    request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    request.add_header("User-Agent", "dark-factory-judge")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            token = json.load(response).get("token", "")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace").strip()[:300]
+        die(f"GitHub answered {exc.code} for installation {installation}: {detail}")
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        die(f"could not reach GitHub: {exc}")
+    if not token:
+        die("GitHub returned no token")
+    print(token)
+
+
+if __name__ == "__main__":
+    main()

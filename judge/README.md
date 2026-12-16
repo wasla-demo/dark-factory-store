@@ -38,7 +38,7 @@ Two properties are worth naming before the instructions:
 | what | where it goes | how to get it |
 | --- | --- | --- |
 | The shared secret that signs the webhook | `JUDGE_HMAC_SECRET` in `judge/.env` **and** the repository secret `JUDGE_HMAC_SECRET` | `openssl rand -hex 32`. Same value in both places, nothing else knows it. |
-| A token that may write the verdict | `JUDGE_GITHUB_TOKEN` in `judge/.env`, or `JUDGE_GITHUB_TOKEN_COMMAND` | **A GitHub App installation token** with **Checks: write**, if you want a check run: a title, a summary, the failing scenario ids and a re-run button. GitHub refuses a personal access token here with `403 You must authenticate via a GitHub App`; that is not a bug in this code. With a plain PAT (classic `repo`, or fine-grained with Contents: read and write) the judge posts a **commit status** named `external-judge` instead: one line, same context name, and branch protection can require it. |
+| A token that may write the verdict | `JUDGE_GITHUB_TOKEN_COMMAND` and the three `JUDGE_GITHUB_APP_*` values in `judge/.env` | The **GitHub App route** below: create the App, install it on the one repo, put its key on this host. The image ships `mint-installation-token`, which mints an installation token from that key on every verdict, so the judge can post a **check run**: a title, a summary, the failing scenario ids and a re-run button. |
 | A token that may read the image | `JUDGE_REGISTRY_TOKEN` (+ `JUDGE_REGISTRY_USER`) in `judge/.env` | Fine-grained PAT with **Packages: read**, or a classic token with `read:packages`. A GHCR package starts private even when its repo is public. Skip it if you set the package to public. |
 | The address of the judge | repository secret `JUDGE_WEBHOOK_URL` | `http://<your-host>:8080/webhook`. If it is not reachable from the internet, put a tunnel or a reverse proxy in front, or run the workflow on a self-hosted runner inside your network. |
 | The private suite, checked out | `JUDGE_HOLDOUT_DIR` (default `/srv/holdout`) | `git clone https://github.com/<owner>/dark-factory-holdout.git /srv/holdout`. The judge never fetches it; a timer keeps it current (step 6). |
@@ -46,6 +46,55 @@ Two properties are worth naming before the instructions:
 The repository secrets go in **Settings > Secrets and variables > Actions**:
 `JUDGE_HMAC_SECRET` and `JUDGE_WEBHOOK_URL`. Everything else stays on your server
 in `judge/.env`, which is gitignored.
+
+### The App route (primary): `dark-factory-judge`
+
+A check run needs a GitHub App installation token. GitHub answers a personal
+access token with `403 You must authenticate via a GitHub App`, so the App is not
+optional if the verdict is to carry a summary and a re-run button.
+
+1. **Create the App** at `github.com/settings/apps/new`, on `wasla-demo`:
+   name `dark-factory-judge`, homepage this repo, and **no webhook** (untick
+   **Active**). The workflow calls the judge; GitHub never does.
+2. **Repository permissions, and nothing else:** `Checks: Read and write`,
+   `Contents: Read-only`, `Metadata: Read-only` (metadata comes with them).
+   No organization or account permissions, no events.
+3. **Install it** with **Only on this account** and **Only select
+   repositories** → `dark-factory-store`. Not all repositories: the App only
+   ever writes a check on the one repo.
+4. **Generate a private key** on the App's page and put it on this host, under
+   `JUDGE_DATA_DIR`, which the container already mounts:
+
+   ```bash
+   install -m 600 ~/Downloads/dark-factory-judge.*.private-key.pem \
+     /srv/judge/dark-factory-judge.private-key.pem
+   ```
+
+5. **Fill three values in `judge/.env`:** the App ID (the App's General page),
+   the installation ID (the number in
+   `github.com/settings/installations/<id>` after installing), and the key path.
+   `JUDGE_GITHUB_TOKEN_COMMAND` already points at
+   `/usr/local/bin/mint-installation-token`, which is
+   `judge/scripts/mint-installation-token` copied into the image.
+6. **Try it by hand** before trusting a verdict to it:
+
+   ```bash
+   docker compose exec judge mint-installation-token | cut -c1-4   # ghs_
+   ```
+
+`mint-installation-token` prints one token on stdout and nothing else. It signs
+the JWT itself in plain Python, because the judge image carries no openssl and no
+crypto package, and the key never leaves this host. The judge runs it on every
+verdict; a failure there is reported as a failed verdict, never a pass.
+
+### The fallback: a personal access token
+
+Still supported, and documented so the trade is visible. Fill
+`JUDGE_GITHUB_TOKEN` (classic `repo`, or fine-grained with **Contents: read and
+write**) and comment out `JUDGE_GITHUB_TOKEN_COMMAND`. The judge tries the check
+run, gets the 403, and posts a **commit status** named `external-judge` instead:
+one line of text, same context name, and branch protection can require it just
+the same. You lose the summary, the failing scenario ids and the re-run button.
 
 ---
 
@@ -57,7 +106,7 @@ Needs docker, docker compose, and a checkout of this repo.
 # 1. the judge itself
 cd dark-factory-store/judge
 cp .env.example .env
-$EDITOR .env                                  # fill in the five values above
+$EDITOR .env                                  # fill in the values above
 openssl rand -hex 32                          # paste into JUDGE_HMAC_SECRET (both places)
 
 # 2. the image the private suite runs in, built once
@@ -219,7 +268,7 @@ anything.
 
 | symptom | where to look |
 | --- | --- |
-| check never appears | `docker compose logs judge`. `403 ... You must authenticate via a GitHub App` on the check-run call is expected for a PAT; the judge then posts a commit status, which shows on the commit as `external-judge`. If neither appears, the token cannot write to the repo at all. A missing verdict blocks the pull request, which is the safe direction. |
+| check never appears | `docker compose logs judge`. With the App route, a `mint-installation-token: ...` line means the App values are wrong: the key path is not readable in the container, the App ID or installation ID is off, or the key was deleted. `403 ... You must authenticate via a GitHub App` is expected only on the PAT fallback; the judge then posts a commit status, which shows on the commit as `external-judge`. If neither appears, the token cannot write to the repo at all. A missing verdict blocks the pull request, which is the safe direction. |
 | `could not pull` | the package is private: set `JUDGE_REGISTRY_TOKEN`. Or the workflow never pushed: look at the `judge-dispatch` run. |
 | `never answered /health` | `logs/04-app.log` has the app's own output; the container log is kept as `logs/04-app.log` and the probe's as `logs/04-health.log` |
 | `the private suite is missing` | `JUDGE_HOLDOUT_DIR` is wrong or the checkout is empty. The judge fails rather than skipping. |

@@ -23,6 +23,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY service ./service
 
+# Mints the installation token the check run needs. JUDGE_GITHUB_TOKEN_COMMAND
+# points at it; it is standard-library Python, so nothing is installed for it.
+COPY scripts/mint-installation-token /usr/local/bin/mint-installation-token
+RUN chmod 755 /usr/local/bin/mint-installation-token
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 \
