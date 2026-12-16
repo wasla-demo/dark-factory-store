@@ -50,6 +50,17 @@ jobs:
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
 
+      - name: Normalise the Coolify base URL
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          case "$url" in
+            http://*|https://*) ;;
+            *) url="https://$url" ;;
+          esac
+          echo "coolify base: $url"
+          echo "COOLIFY_API=$url" >> "$GITHUB_ENV"
+
       - name: Check the token, the URL and the app before deploying anything
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
@@ -59,13 +70,19 @@ jobs:
           # wrong token therefore costs one failed run instead of a silent skip,
           # and the body is printed with the token redacted so nothing leaks.
           body="$(mktemp)"
-          status="$(curl -sS -o "$body" -w '%{http_code}' --max-time 60 \
+          headers="$(mktemp)"
+          status="$(curl -sS -D "$headers" -o "$body" -w '%{http_code}' --max-time 60 \
             -H "Authorization: Bearer $COOLIFY_TOKEN" \
             -H "Accept: application/json" \
-            "$COOLIFY_URL/api/v1/applications/$COOLIFY_APP_UUID" || true)"
+            "$COOLIFY_API/api/v1/applications/$COOLIFY_APP_UUID" || true)"
           redacted="$(sed -e "s|$COOLIFY_TOKEN|<redacted>|g" "$body" 2>/dev/null || true)"
           if [ "$status" != "200" ]; then
             echo "::error::the Coolify token, URL or app id is not usable: HTTP $status"
+            echo "requested: $COOLIFY_API/api/v1/applications/$COOLIFY_APP_UUID"
+            # A redirect is the usual sign that the base URL is wrong, so say where
+            # it wanted to send us. curl does not follow it: following a redirect to
+            # a login page would turn a wrong URL into a passing check.
+            grep -i '^location:' "$headers" || echo "(no Location header)"
             printf '%s\n' "$redacted"
             exit 1
           fi
@@ -84,7 +101,7 @@ jobs:
             -H "Authorization: Bearer $COOLIFY_TOKEN" \
             -H "Accept: application/json" \
             --max-time 60 \
-            "$COOLIFY_URL/api/v1/deploy?uuid=$COOLIFY_APP_UUID&force=false")"
+            "$COOLIFY_API/api/v1/deploy?uuid=$COOLIFY_APP_UUID&force=false")"
           uuid="$(printf '%s' "$response" | jq -r '.deployments[0].deployment_uuid // empty')"
           if [ -z "$uuid" ]; then
             echo "::error::Coolify did not return a deployment uuid"
@@ -104,7 +121,7 @@ jobs:
           while [ "$SECONDS" -lt "$deadline" ]; do
             body="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
               -H "Accept: application/json" --max-time 60 \
-              "$COOLIFY_URL/api/v1/deployments/$DEPLOYMENT_UUID")"
+              "$COOLIFY_API/api/v1/deployments/$DEPLOYMENT_UUID")"
             status="$(printf '%s' "$body" | jq -r '.status // "unknown"')"
             echo "status: $status"
             case "$status" in
@@ -126,6 +143,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Normalise the Coolify base URL
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          case "$url" in
+            http://*|https://*) ;;
+            *) url="https://$url" ;;
+          esac
+          echo "COOLIFY_API=$url" >> "$GITHUB_ENV"
+
       - name: Read /health, check the commit, and check the leak paths
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
@@ -133,7 +160,7 @@ jobs:
           set -euo pipefail
           app="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
             -H "Accept: application/json" --max-time 60 \
-            "$COOLIFY_URL/api/v1/applications/$COOLIFY_APP_UUID")"
+            "$COOLIFY_API/api/v1/applications/$COOLIFY_APP_UUID")"
           base="$(printf '%s' "$app" | jq -r '.fqdn // empty')"
           if [ -z "$base" ]; then
             echo "::error::Coolify did not report an fqdn for this application"
