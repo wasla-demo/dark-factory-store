@@ -109,3 +109,36 @@ attention every time the gate changes.
   README says so.
 - The holdout checkout uses `actions/checkout` with `token:`, so the token never appears in a
   command line, a URL in the log, or `.git/config` after the job.
+
+## Reading a red holdout run
+
+The acceptance suite lives in a repository this one cannot read, so the gate cannot
+tell you what it asserted. It can tell you what changed, which is usually the
+question you actually have. Every scenario in a run lands in one of four classes:
+
+| class | what it means | what it costs you |
+| --- | --- | --- |
+| `REGRESSION` | it passed on main and fails on this pull request | you broke something that worked: look at the diff |
+| `STILL_FAILING` | it did not pass on main and does not pass now | not yours to fix here, but the suite is not green |
+| `FAIL_TO_PASS` | it did not pass on main and passes now | the evidence this change did something |
+| `PASS_TO_PASS` | it passed on main and still passes | nothing: this is the floor holding |
+
+"Passing on main" is `.gates/holdout-baseline.json`: the ids a run on main recorded,
+with the commit and the date. It is a committed file, so widening it is a change to
+the gate and needs the `gate-change-approved` label. A baseline that updates itself
+is not a baseline, and a baseline nobody reviews is a rubber stamp.
+
+The run prints the scenario id, its class, its outcome, its duration, and one of
+four words for the failure: `assertion`, `connection`, `timeout`, `other`. It does
+not print the test's source, its docstring, or the text of the assertion. The id
+and the word are enough to know whether to look at your diff or at main. The
+assertion text is the part that would hand the suite to whoever reads the log.
+
+To record the baseline, run the holdout stage on main with a green suite:
+
+```bash
+python .gates/gates.py --only holdout --record-holdout-baseline
+```
+
+That writes the file and stops. Committing it is a gate change: branch, commit,
+label, pull request.
