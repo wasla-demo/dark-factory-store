@@ -1,0 +1,4 @@
+# The judge service. Deliberately small: the container work is done by the docker
+# CLI, and the GitHub call is urllib, so the only real dependency is the web server.
+fastapi==0.115.6
+uvicorn==0.34.0

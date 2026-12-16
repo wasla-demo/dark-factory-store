@@ -1,0 +1,121 @@
+name: judge-dispatch
+
+# GitHub's whole job now: build the image, push it to ghcr tagged with the commit
+# sha, tell the judge, stop.
+#
+# It does not run the acceptance suite. It does not produce a verdict. There is
+# no step in this file that can turn a red judge green, and no secret in it that
+# can read the private suite. The verdict arrives as a check run named
+# `external-judge`, posted by the judge on your own server, and branch protection
+# requires that check.
+#
+# Why ship an image instead of the code: the judge pulls ghcr.io/<repo>:<sha> and
+# runs exactly that. The tag is the commit, so there is no `latest` to move and
+# nothing to substitute. The judge refuses any image that is not this repo at
+# this sha.
+#
+# Fail closed: if the judge's address or the shared secret is missing, this run
+# fails. A green build with no verdict would be a pull request that looks judged
+# and is not.
+#
+# Changing the gate, the judge or this workflow is a human act: a pull request
+# that touches .gates/, .github/workflows/ or judge/ fails here unless it carries
+# the label `gate-change-approved`, which only someone with write access can add.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: judge-dispatch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    name: build-and-dispatch
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: The gate, the judge and this workflow must not change inside a pull request
+        run: |
+          set -euo pipefail
+          base="origin/${{ github.base_ref }}"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${{ github.base_ref }}"
+          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows judge)"
+          if [ -z "$changed" ]; then
+            echo "gate, judge and workflow files untouched by this pull request"
+            exit 0
+          fi
+          if [ "${{ contains(github.event.pull_request.labels.*.name, 'gate-change-approved') }}" = "true" ]; then
+            echo "::notice::This pull request edits the gate, the judge or the workflow, and carries the gate-change-approved label:"
+            echo "$changed"
+            exit 0
+          fi
+          echo "::error::This pull request edits the gate, the judge or the workflow:"
+          echo "$changed"
+          echo "That needs a human. Remove it from this pull request, or ask the owner to label it gate-change-approved."
+          exit 1
+
+      - name: Fail closed when the judge is not configured
+        env:
+          JUDGE_WEBHOOK_URL: ${{ secrets.JUDGE_WEBHOOK_URL }}
+          JUDGE_HMAC_SECRET: ${{ secrets.JUDGE_HMAC_SECRET }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$JUDGE_WEBHOOK_URL" ] || missing="$missing JUDGE_WEBHOOK_URL"
+          [ -n "$JUDGE_HMAC_SECRET" ] || missing="$missing JUDGE_HMAC_SECRET"
+          if [ -n "$missing" ]; then
+            echo "::error::The judge is not configured:$missing"
+            echo "Add them under Settings > Secrets and variables > Actions. Without them nothing can judge this commit, so this run fails rather than reporting a build nobody checked. A pull request from a fork never receives secrets, and fails here for the same reason."
+            exit 1
+          fi
+
+      - name: Set up docker buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image, tagged with the commit
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${SHA}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker buildx build \
+            --push \
+            --tag "$image" \
+            --cache-from "type=gha" \
+            --cache-to "type=gha,mode=max" \
+            --provenance=false \
+            .
+          echo "pushed $image"
+
+      - name: Hand it to the judge
+        env:
+          JUDGE_WEBHOOK_URL: ${{ secrets.JUDGE_WEBHOOK_URL }}
+          JUDGE_HMAC_SECRET: ${{ secrets.JUDGE_HMAC_SECRET }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF: ${{ github.ref }}
+        run: ./judge/scripts/notify.sh
+
+      # Nothing after this step: no tests, no verdict, no comment. The judge owns
+      # the answer, and the check run is how it comes back.

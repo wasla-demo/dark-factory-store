@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Make main require the "gates" check and refuse direct pushes.
+# Make main require the "external-judge" check and refuse direct pushes.
 #
 #   ./scripts/protect-main.sh
 #
@@ -17,7 +17,7 @@ if gh api -X PUT "repos/$OWNER/$STORE_REPO/branches/$BRANCH/protection" --input 
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": ["gates"]
+    "contexts": ["external-judge"]
   },
   "enforce_admins": true,
   "required_pull_request_reviews": {
@@ -31,12 +31,12 @@ if gh api -X PUT "repos/$OWNER/$STORE_REPO/branches/$BRANCH/protection" --input 
 }
 JSON
 then
-  echo "branch protection set: PR required, 'gates' required, no force push, admins included"
+  echo "branch protection set: PR required, 'external-judge' required, no force push, admins included"
 else
   echo "branch protection API refused (private repo on a free plan?), trying a ruleset"
   gh api -X POST "repos/$OWNER/$STORE_REPO/rulesets" --input - >/dev/null <<'JSON'
 {
-  "name": "main needs a green gate",
+  "name": "main needs a green judge",
   "target": "branch",
   "enforcement": "active",
   "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
@@ -52,7 +52,7 @@ else
     }},
     {"type": "required_status_checks", "parameters": {
       "strict_required_status_checks_policy": true,
-      "required_status_checks": [{"context": "gates"}]
+      "required_status_checks": [{"context": "external-judge"}]
     }}
   ]
 }

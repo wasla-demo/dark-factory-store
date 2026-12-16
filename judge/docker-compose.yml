@@ -1,0 +1,30 @@
+# The judge, on your own server.
+#
+#   docker compose up -d --build
+#
+# Two paths are mounted at the SAME path inside the container as on the host
+# (/srv/holdout and /srv/judge). That is not laziness: the judge starts sibling
+# containers on the host's docker daemon, so every -v it passes has to be a host
+# path. Same path in, same path out, no translation layer.
+services:
+  judge:
+    build: .
+    image: dark-factory-judge:1
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Loopback only. GitHub never calls this service; your workflow does.
+      - "127.0.0.1:${JUDGE_PORT:-8080}:8080"
+    volumes:
+      # Required: the judge starts the app container and the suite container.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Required, same path inside and out.
+      - ${JUDGE_DATA_DIR:-/srv/judge}:${JUDGE_DATA_DIR:-/srv/judge}
+      - ${JUDGE_HOLDOUT_DIR:-/srv/holdout}:${JUDGE_HOLDOUT_DIR:-/srv/holdout}:ro
+    security_opt:
+      - no-new-privileges
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

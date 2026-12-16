@@ -9,15 +9,58 @@ the store. The point is where the tests and the gate live.
 
 ---
 
+## The loop as it runs now: GitHub builds, your server judges
+
+There are two halves, and neither can do the other's job.
+
+```
+pull request
+   │
+   ├─ GitHub Actions (.github/workflows/judge.yml)
+   │     build the image → push ghcr.io/<owner>/dark-factory-store:<sha>
+   │     sign one JSON body with the shared secret → POST it → stop
+   │
+   └─ the judge (judge/, on your own server)
+         verify the signature          unsigned or tampered: 401, nothing runs
+         seen this sha before?         yes: return the stored result, run nothing
+         docker pull <image>           by sha tag, never latest
+         docker run                    no network, read-only, capped, killed on a timer
+         run the private suite         second container, same netns, suite mounted read-only
+         write report.json + summary.md
+         POST the check run            external-judge: success or failure
+```
+
+What changed and why it matters:
+
+- **GitHub no longer decides anything.** Its only claim is "I built this commit". There is no test
+  step, no suite, no verdict, and no way for a workflow to report success on the check that branch
+  protection reads. That check is written by a machine the coding agent does not control.
+- **The verdict is a check run named `external-judge`,** posted by the judge with `checks: write`.
+  Branch protection requires it (`scripts/protect-main.sh`). A judge that cannot pull, cannot boot,
+  cannot reach `/health`, or cannot run the suite posts a failure, so "could not check" never turns
+  into "passed".
+- **The six-stage gate still exists** as `.gates/gates.py`, and still runs by hand. It is how you
+  check your own machine before pushing, and how you would run the whole thing with no server.
+  What it no longer is: the thing that gates `main`.
+- **The judge's code is not in the pull request's path.** It is deployed from your checkout, so an
+  agent editing `judge/` in a pull request changes nothing until you deploy it.
+
+`judge/README.md` is the deployment: what to install, the five values to provide and where each one
+ goes, and the exact commands.
+
+---
+
 ## Where everything physically lives
 
 This is the part worth reading twice, because it is the whole design.
 
 | Thing | Lives in | Who can read it | Who can change it |
 | --- | --- | --- | --- |
-| Store code, visible tests (`tests/`), gate runner (`.gates/gates.py`), workflow (`.github/workflows/gates.yml`) | this repo, on GitHub | anyone with repo access, including the coding agent | the coding agent, in a pull request |
+| Store code, visible tests (`tests/`), gate runner (`.gates/gates.py`), workflow (`.github/workflows/judge.yml`) | this repo, on GitHub | anyone with repo access, including the coding agent | the coding agent, in a pull request |
 | Acceptance tests (`tests/test_acceptance_*.py`) | **`dark-factory-holdout`, a separate PRIVATE repo** | only identities holding a token for it | you, by hand |
-| The token that reads the holdout repo | **GitHub Actions secret `HOLDOUT_TOKEN`** in this repo | GitHub, at workflow runtime | you, in Settings > Secrets |
+| The judge (`judge/`), the checkout of the private suite, every report | **your server**, not GitHub | you | you, by deploying |
+| The verdict | a check run named `external-judge`, written by the judge | anyone who can read the PR | the judge, with `checks: write` |
+| The shared secret that signs the webhook | repository secret `JUDGE_HMAC_SECRET` **and** `judge/.env` on your server | GitHub at run time; the judge at run time | you, in both places |
 | The coding agent's own credentials | a fine-grained PAT scoped to **this repo only** | the agent, on your machine | you |
 
 ### Why a folder on your own disk is not hidden
@@ -68,25 +111,27 @@ Two deliberate choices:
   stage 5 starts the container and stage 6 talks to it over a real port.
 - **The holdout stage fails when the suite is missing.** It never skips. A skip is a green light
   an agent can give itself by deleting a folder, so the gate fails closed instead.
-- **The gate exits non-zero on any failure and writes `.gates/report.json`**, which the workflow
-  uploads as an artifact. The PR comment you read later is that file, not a model's opinion.
+- **The gate exits non-zero on any failure and writes `.gates/report.json`**, so a local run leaves
+  the same evidence a CI run used to: every stage, its exit code and its output. Nothing uploads it
+  any more; it is a file on your machine.
 
 ### What runs when, and what it costs
 
-A pull request runs all six stages, which means it really does build the image, boot the container
-and drive the private suite over HTTP against it. A push to `main` runs only the four fast ones
-(`secrets`, `lint`, `types`, `unit`), because `main` only ever receives code a pull request already
-proved; re-cloning the private suite and rebuilding the image there would only spend minutes.
+On GitHub, a pull request now runs one job: build the image, push it to ghcr tagged with the commit
+sha, sign and POST one webhook, stop. No tests, no suite, no container boot. That is a couple of
+minutes of Actions time and no secrets that can read the private suite, because the workflow no
+longer needs one: the judge holds the suite, not GitHub.
 
-Caching: `setup-python` caches the pip downloads against `requirements*.txt`, `buildx` keeps the
-docker layers in the Actions cache (`--cache-from type=gha`), and `.mypy_cache` / `.ruff_cache`
-are restored between runs. Concurrency is per branch with `cancel-in-progress`, so pushing twice
-in a row cancels the first run instead of paying for both.
+The judging happens on your server, in the judge. `judge/README.md` has the deployment; the short
+version is one compose service, one runner image built once, and a checkout of the private suite.
 
-Changing the gate itself is a human act: the workflow fails any pull request that touches
-`.gates/` or `.github/workflows/`, unless that pull request carries the `gate-change-approved`
-label, which only someone with write access can add. That is also how this repo's own cost-control
-change to the workflow was landed.
+Caching: `buildx` keeps the docker layers in the Actions cache (`--cache-from type=gha`), and
+concurrency is per branch with `cancel-in-progress`, so pushing twice in a row cancels the first
+run instead of paying for both.
+
+Changing the gate, the judge or the workflow is a human act: the workflow fails any pull request
+that touches `.gates/`, `.github/workflows/` or `judge/`, unless that pull request carries the
+`gate-change-approved` label, which only someone with write access can add.
 
 Run it locally:
 
@@ -105,13 +150,13 @@ python .gates/gates.py --only holdout --base-url http://127.0.0.1:8000
 
 ## Live status: the webhook and `gate-status.json`
 
-The gate reports itself while it runs, so a run can be watched somewhere other than a GitHub
-tab. Two outputs, every run:
+The gate reports itself while it runs, so a local run can be watched somewhere other than a
+terminal. This is the gate's own feed, and it is still here for `python .gates/gates.py`; the
+workflow no longer uploads anything, because the workflow no longer runs the gate. Two outputs,
+every local run:
 
-- **`.gates/gate-status.json`**, uploaded as the `gate-status` artifact. The workflow uploads it
-  with `if: always()`, so a red run has it, and so does a run where a stage blew up.
-- **The same events, POSTed one at a time** to `GATE_WEBHOOK_URL`, when that variable is set. On
-  Actions it comes from the optional `GATE_WEBHOOK_URL` secret; a fork's PR never gets it.
+- **`.gates/gate-status.json`**, written on every path out of the gate, red or green.
+- **The same events, POSTed one at a time** to `GATE_WEBHOOK_URL`, when that variable is set.
 
 Best effort, on purpose. If the URL is unset, unreachable, slow (5 s timeout) or answers 500, the
 gate prints `GATE webhook: ... (ignored)` on stderr and carries on. The feed cannot change a
@@ -213,12 +258,12 @@ GATE_WEBHOOK_URL=http://127.0.0.1:5678/webhook/dark-factory-gate \
 ## The demo pull request
 
 `feature/cart-quantity` adds an explicit `quantity` to add-to-cart. The first commit passes all 23
-visible tests and fails the gate: the acceptance suite catches that adding the same product twice
+visible tests and fails the judge: the acceptance suite catches that adding the same product twice
 now overwrites the line instead of accumulating it, and that line totals stopped counting units.
-The second commit fixes both. The check on that PR goes red, then green, and the PR is left open
-for you to merge.
+The second commit fixes both. The `external-judge` check on that PR goes red, then green, and the
+PR is left open for you to merge.
 
-Read the red run's log to see exactly which scenario failed and what it expected. That log is the
+Read the judge's summary for the red run to see exactly which scenarios failed. That summary is the
 argument for the whole design: the agent's own tests were green, and the thing that caught it was
 a test it could not see.
 
@@ -252,18 +297,20 @@ the decline path without a payment provider.
 
 1. **Two repos.** Your project, and `<project>-holdout`, private, containing only acceptance tests.
 2. **Two tokens, two scopes.** A fine-grained PAT for the coding agent: contents and pull requests
-   on the project repo, nothing else. A second fine-grained PAT for CI: read-only on the holdout
-   repo. Different tokens, different scopes. This is the load-bearing step; everything else is
-   detail.
-3. **The secret.** Save the CI token as `HOLDOUT_TOKEN` in the project repo's Actions secrets. Never
-   in a file, never in chat, never in the workflow.
-4. **The gate.** Copy `.gates/gates.py`, keep the six stages, keep "missing holdout = fail".
-5. **The workflow.** Copy `.github/workflows/gates.yml`. The second `actions/checkout` step is the
-   one that matters: it pulls the private repo into `.holdout` with that token.
-6. **Protect main.** Require the `gates` check, require a pull request, no direct pushes, no force
-   pushes. `scripts/protect-main.sh` does it.
-7. **Give the agent a work order, not a goal.** "Make the gate green" is the instruction. It can
-   read the gate's failure output; it cannot read the test.
+   on the project repo, nothing else. A second token for the judge: checks on the project repo,
+   plus read on the holdout checkout it keeps locally. Different tokens, different scopes. This is
+   the load-bearing step; everything else is detail.
+3. **The secret.** One HMAC secret, generated once and put in two places: the repository secret
+   `JUDGE_HMAC_SECRET` and the judge's `.env`. It signs the one message between them. The judge
+   never holds a credential that can read the private suite; the suite is checked out on the box.
+4. **The gate.** Copy `.gates/gates.py` for local runs, and `judge/` for the machine that decides.
+   Keep "missing holdout = fail" in both.
+5. **The workflow.** Copy `.github/workflows/judge.yml`: build, push to ghcr by sha, sign, POST,
+   stop. There is deliberately no verdict step in it.
+6. **Protect main.** Require the `external-judge` check, require a pull request, no direct pushes,
+   no force pushes. `scripts/protect-main.sh` does it.
+7. **Give the agent a work order, not a goal.** "Make the check green" is the instruction. It can
+   read the failing scenario ids; it cannot read the test.
 8. **You merge.** That is the only step in the loop that a human keeps, and it is the point.
 
 ---
@@ -272,21 +319,27 @@ the decline path without a payment provider.
 
 Being straight about the limits, because a loop you trust for the wrong reason is worse than none:
 
-- **The agent can edit the gate in the same PR.** The workflow refuses any PR that touches
-  `.gates/` or `.github/workflows/` unless the PR carries the `gate-change-approved` label, and the
-  required check pins the check name, so removing the job leaves the PR blocked. But an agent that
-  edits the workflow *and* keeps a job named `gates` can fake a pass. Closing that needs a path
-  ruleset with a second reviewer (a second GitHub account, or an org team). Solo, the honest
-  statement is: the gate stops mistakes and laziness, not a determined adversary who owns your
-  workflow files.
+- **The agent can edit the workflow in the same PR.** The workflow refuses any PR that touches
+  `.gates/`, `.github/workflows/` or `judge/` unless the PR carries the `gate-change-approved`
+  label, and branch protection pins the check name, so deleting the workflow leaves the PR blocked.
+  An agent that rewrites the workflow could still push an image whose contents are not the commit.
+  Closing that needs a path ruleset with a second reviewer (a second GitHub account, or an org
+  team). Solo, the honest statement is: this stops mistakes and laziness, not a determined
+  adversary who owns your workflow files.
+- **Your server is now in the loop.** If the judge is down, nothing is judged and PRs stay blocked.
+  That is the right failure direction, but it is a machine you have to keep alive, patched, and
+  reachable from GitHub.
+- **The judge runs code from a pull request.** That is the job. The limits in `judge/README.md`
+  (no network, read-only, memory/cpu/pid caps, no capabilities, a wall clock) are what keeps it
+  contained, and they are only as good as the host's docker daemon. Do not put the judge on a box
+  that holds anything else you care about.
 - **The holdout suite is only as good as its scenarios.** It is your specification in executable
   form. Tests that only restate the visible ones buy you nothing.
-- **Nothing here reviews design.** The gate says "the behaviour I wrote down still holds". It does
+- **Nothing here reviews design.** The judge says "the behaviour I wrote down still holds". It does
   not say "this is the right feature".
-- **Secrets in CI are readable by anything the workflow runs.** If a PR's code runs in the same job
-  as the secret, that code could read it. This workflow never executes PR-supplied scripts before
-  the holdout checkout, and the runner is ephemeral, but do not add steps that run untrusted code
-  ahead of the secret.
+- **Secrets on the judge host are readable by anything the judge runs.** The app container and the
+  suite container get no credentials and no network, but the judge service itself holds the check
+  token. Keep it to `checks: write` on one repo and it can do nothing else.
 
 ---
 
@@ -301,8 +354,12 @@ app/
   routers/           products, cart, orders, admin
   seed.py            demo catalog when SEED_DEMO=1
 tests/               visible tests: what the agent is allowed to read
-.gates/gates.py      the six deterministic stages
-.github/workflows/   gates.yml, the required check
+.gates/gates.py      the six deterministic stages, for local runs
+.github/workflows/   judge.yml: build, push to ghcr, sign, POST, stop
+judge/               the service that judges: signature, container, suite, report, check
+  service/           runner.py (limits), security.py (HMAC), checks.py (check runs)
+  tests/             the judge's own tests, including the fake container CLI
+  README.md          deployment: what to provide, where each value goes
 scripts/             setup-github.sh, protect-main.sh
 docs/                security-model.md, the longer version of the table above
 ```

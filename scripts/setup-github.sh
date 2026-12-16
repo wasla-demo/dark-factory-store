@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wire the two repos, the secret, and protected main.
+# Wire the two repos, the two secrets the workflow needs, and protected main.
 #
 #   cd dark-factory-store
 #   ./scripts/setup-github.sh
@@ -41,34 +41,51 @@ else
     --source . --remote origin --push
 fi
 
-# 3. the secret the workflow reads the judge with -----------------------------
+# 3. the two secrets the workflow needs ---------------------------------------
 cat <<'TXT'
 
-Now create two fine-grained tokens at https://github.com/settings/tokens?type=beta
+Two tokens are involved now, and neither one is for the workflow:
 
   A) "coding-agent"  - Repository access: only dark-factory-store
                        Permissions: Contents read/write, Pull requests read/write
-                       Give this to Claude Code. It cannot see the holdout repo.
+                       Give this to the coding agent. It cannot see the holdout repo.
 
-  B) "gates-ci"      - Repository access: only dark-factory-holdout
-                       Permissions: Contents read-only
-                       This one goes in the Actions secret and nowhere else.
+  B) "judge"         - Repository access: only dark-factory-store
+                       Permissions: Checks read/write
+                       This one goes into judge/.env on your server. It can post a
+                       verdict and nothing else: no code, no pull requests.
+
+The private suite is not read by GitHub at all any more. The judge holds a
+checkout of it on your own machine, so no Actions secret can reach it.
+
+What GitHub does need is the judge's address and the shared secret that signs
+the one message between you:
 
 TXT
-read -r -s -p "Paste the gates-ci token (input hidden), then press enter: " GATES_CI_TOKEN
-echo
-if [ -z "${GATES_CI_TOKEN}" ]; then
-  echo "no token given, stopping before the secret step" >&2
+
+if [ -z "${JUDGE_HMAC_SECRET:-}" ]; then
+  JUDGE_HMAC_SECRET="$(openssl rand -hex 32)"
+  echo "generated a fresh HMAC secret (put the same value in judge/.env):"
+  echo
+  echo "  $JUDGE_HMAC_SECRET"
+  echo
+fi
+read -r -p "Judge webhook URL (e.g. https://judge.example.com/webhook): " JUDGE_WEBHOOK_URL
+if [ -z "${JUDGE_WEBHOOK_URL}" ]; then
+  echo "no webhook URL given, stopping before the secret step" >&2
   exit 1
 fi
-printf '%s' "$GATES_CI_TOKEN" | gh secret set HOLDOUT_TOKEN --repo "$OWNER/$STORE_REPO"
-unset GATES_CI_TOKEN
 
+printf '%s' "$JUDGE_HMAC_SECRET" | gh secret set JUDGE_HMAC_SECRET --repo "$OWNER/$STORE_REPO"
+printf '%s' "$JUDGE_WEBHOOK_URL" | gh secret set JUDGE_WEBHOOK_URL --repo "$OWNER/$STORE_REPO"
 echo
 gh secret list --repo "$OWNER/$STORE_REPO"
 
 # 4. protect main -------------------------------------------------------------
+# The check name has to exist before GitHub accepts it, so run this after the
+# judge has posted at least one check.
 ./scripts/protect-main.sh
 
 echo
 echo "Done. Open https://github.com/$OWNER/$STORE_REPO"
+echo "Next: judge/README.md, then set JUDGE_HMAC_SECRET in judge/.env to the value above."
