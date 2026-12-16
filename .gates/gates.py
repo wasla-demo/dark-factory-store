@@ -16,6 +16,12 @@ imports nothing from this repo, so it can only see what a real client sees.
 Locally the .holdout directory will be missing, and the stage then FAILS on
 purpose. Never turn a missing holdout suite into a skip: a skip is a green light
 the agent could give itself by deleting a folder.
+
+Live status: every stage start, every stage end and the final verdict are emitted
+as one JSON object each and POSTed to GATE_WEBHOOK_URL when that variable is set.
+The same events plus the verdict are written to .gates/gate-status.json on every
+run. The webhook is best effort: unset, slow or broken, the gate prints one line
+and carries on, because a status feed must never be able to turn a green run red.
 """
 
 from __future__ import annotations
@@ -43,6 +49,15 @@ HOLDOUT_DIR = Path(os.environ.get("HOLDOUT_DIR", ROOT / ".holdout"))
 IMAGE_TAG = "dark-factory-store:gate"
 CONTAINER_NAME = "dark-factory-store-gate"
 DEFAULT_PORT = int(os.environ.get("GATE_PORT", "18080"))
+
+# Live status feed. GATE_WEBHOOK_URL is optional: unset means no event leaves this
+# machine and the run behaves exactly as it did before. Short timeout, no retries,
+# nothing raised: a status feed must never be able to fail the gate.
+WEBHOOK_URL = os.environ.get("GATE_WEBHOOK_URL", "").strip()
+WEBHOOK_TIMEOUT_SECONDS = 5.0
+STATUS_PATH = ROOT / ".gates" / "gate-status.json"
+STATUS_SCHEMA_VERSION = 1
+REPO_NAME = "dark-factory-store"
 
 # What the build stage started, so the holdout stage can talk to it over HTTP.
 RUNTIME: dict[str, str | None] = {"base_url": None, "admin_token": None, "container": None}
@@ -138,6 +153,134 @@ def counts_summary(counts: tuple[int, int, int, int] | None) -> str:
     if skipped:
         parts.append(f"{skipped} skipped")
     return ", ".join(parts)
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def run_id() -> str:
+    """One id per run: the Actions run plus its attempt, or a random local one."""
+    actions_run = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if actions_run:
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1").strip()
+        return f"gh-{actions_run}-{attempt}"
+    return f"local-{secrets.token_hex(6)}"
+
+
+def run_url() -> str | None:
+    server = os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/")
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    actions_run = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if server and repo and actions_run:
+        return f"{server}/{repo}/actions/runs/{actions_run}"
+    return None
+
+
+def pytest_failing_ids(xml_path: Path) -> list[str]:
+    """Ids of the failing tests, and nothing else.
+
+    The id is JUnit's own: the test's module path and its name, as in
+    `.holdout.tests.test_acceptance_cart::test_adding_twice_accumulates`. The
+    status feed names what broke, never what it asserted: assertion text and test
+    output stay in the gate log, out of the events and out of the artifact.
+    """
+    if not xml_path.exists():
+        return []
+    try:
+        root = ET.parse(xml_path).getroot()
+    except ET.ParseError:
+        return []
+    suites = [root] if root.tag == "testsuite" else list(root)
+    ids: list[str] = []
+    for suite in suites:
+        for case in suite.iter("testcase"):
+            if case.find("failure") is None and case.find("error") is None:
+                continue
+            path = case.get("file") or case.get("classname") or ""
+            name = case.get("name") or "unknown"
+            ids.append(f"{path}::{name}" if path else name)
+    return ids
+
+
+class StatusFeed:
+    """One JSON event per stage start, stage end and final verdict.
+
+    Events are appended to `events` and, when a webhook URL is configured, POSTed
+    one at a time as they happen. Posting is best effort by construction: every
+    failure is swallowed and reported on stderr, never raised.
+    """
+
+    def __init__(self, repo: str, sha: str, webhook_url: str, url: str | None) -> None:
+        self.repo = repo
+        self.sha = sha
+        self.webhook_url = webhook_url
+        self.run_url = url
+        self.run_id = run_id()
+        self.started_at = utc_now()
+        self.events: list[dict] = []
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.webhook_url)
+
+    def emit(
+        self,
+        event: str,
+        stage: str | None = None,
+        status: str | None = None,
+        duration_ms: int | None = None,
+        failing_scenarios: list[str] | None = None,
+    ) -> dict:
+        payload = {
+            "schema_version": STATUS_SCHEMA_VERSION,
+            "event": event,
+            "run_id": self.run_id,
+            "repo": self.repo,
+            "sha": self.sha,
+            "stage": stage,
+            "status": status,
+            "duration_ms": duration_ms,
+            "failing_scenarios": list(failing_scenarios or []),
+            "timestamp": utc_now(),
+            "run_url": self.run_url,
+        }
+        self.events.append(payload)
+        self.post(payload)
+        return payload
+
+    def post(self, payload: dict) -> None:
+        if not self.webhook_url:
+            return
+        request = urllib.request.Request(
+            self.webhook_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "dark-factory-gate"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=WEBHOOK_TIMEOUT_SECONDS) as response:
+                response.read()
+        except Exception as exc:  # best effort: a broken webhook never fails the gate
+            print(f"GATE webhook: {type(exc).__name__}: {exc} (ignored)", file=sys.stderr)
+
+    def write_status(self, verdict: str) -> Path:
+        """gate-status.json: the events plus the final verdict, written on every run."""
+        document = {
+            "schema_version": STATUS_SCHEMA_VERSION,
+            "run_id": self.run_id,
+            "repo": self.repo,
+            "sha": self.sha,
+            "run_url": self.run_url,
+            "verdict": verdict,
+            "started_at": self.started_at,
+            "finished_at": utc_now(),
+            "webhook_configured": self.enabled,
+            "events": self.events,
+        }
+        STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATUS_PATH.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        return STATUS_PATH
 
 
 # --------------------------------------------------------------------------- stages
@@ -359,6 +502,7 @@ def stage_holdout() -> StageResult:
         seconds,
         f"{summary or 'acceptance suite failed'} against {base_url}",
         tail(out, 60),
+        {"failing_scenarios": pytest_failing_ids(xml)},
     )
 
 
@@ -522,15 +666,33 @@ def main(argv: list[str] | None = None) -> int:
         RUNTIME["admin_token"] = os.environ.get("STORE_ADMIN_TOKEN", "dev-admin-token")
 
     sha = git_sha()
-    print(f"GATE dark-factory-store @ {sha}")
+    feed = StatusFeed(
+        repo=os.environ.get("GITHUB_REPOSITORY", "").strip() or REPO_NAME,
+        sha=sha,
+        webhook_url=WEBHOOK_URL,
+        url=run_url(),
+    )
+    webhook_state = "configured" if feed.enabled else "not configured (events stay local)"
+    print(f"GATE {REPO_NAME} @ {sha}")
+    print(f"     run: {feed.run_id}")
+    print(f"     webhook: {webhook_state}")
     print(f"     stages: {', '.join(selected)}")
     print("")
 
     results: list[StageResult] = []
+    verdict = "FAIL"
     try:
         for name in selected:
+            feed.emit("stage.start", stage=name, status="running")
             result = STAGES[name]()
             results.append(result)
+            feed.emit(
+                "stage.end",
+                stage=name,
+                status=result.status,
+                duration_ms=round(result.seconds * 1000),
+                failing_scenarios=result.details.get("failing_scenarios"),
+            )
             print(
                 f"[{result.status.upper():^4}] {name:<8} {result.seconds:6.1f}s  {result.summary}"
             )
@@ -538,24 +700,27 @@ def main(argv: list[str] | None = None) -> int:
                 for row in result.output.splitlines():
                     print(f"         | {row}")
                 print("")
+
+        failed = [result for result in results if result.status == "fail"]
+        skipped = [result for result in results if result.status == "skipped"]
+        verdict = "PASS" if not failed and not skipped else "FAIL"
+        print("")
+        print(f"GATE RESULT: {verdict} ({len(results) - len(failed)}/{len(results)} stages passed)")
+        feed.emit("run.verdict", status=verdict.lower())
     finally:
+        # Written on every path out of here, a crash included: the workflow
+        # uploads both files with `if: always()`.
+        report = {
+            "repo": REPO_NAME,
+            "sha": sha,
+            "verdict": verdict,
+            "stages": [asdict(result) for result in results],
+            "generated_at": utc_now(),
+        }
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        REPORT_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        feed.write_status(verdict)
         teardown()
-
-    failed = [result for result in results if result.status == "fail"]
-    skipped = [result for result in results if result.status == "skipped"]
-    verdict = "PASS" if not failed and not skipped else "FAIL"
-    print("")
-    print(f"GATE RESULT: {verdict} ({len(results) - len(failed)}/{len(results)} stages passed)")
-
-    report = {
-        "repo": "dark-factory-store",
-        "sha": sha,
-        "verdict": verdict,
-        "stages": [asdict(result) for result in results],
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     if args.json:
         print(json.dumps(report, indent=2))

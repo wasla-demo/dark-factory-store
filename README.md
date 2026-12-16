@@ -103,6 +103,113 @@ python .gates/gates.py --only holdout --base-url http://127.0.0.1:8000
 
 ---
 
+## Live status: the webhook and `gate-status.json`
+
+The gate reports itself while it runs, so a run can be watched somewhere other than a GitHub
+tab. Two outputs, every run:
+
+- **`.gates/gate-status.json`**, uploaded as the `gate-status` artifact. The workflow uploads it
+  with `if: always()`, so a red run has it, and so does a run where a stage blew up.
+- **The same events, POSTed one at a time** to `GATE_WEBHOOK_URL`, when that variable is set. On
+  Actions it comes from the optional `GATE_WEBHOOK_URL` secret; a fork's PR never gets it.
+
+Best effort, on purpose. If the URL is unset, unreachable, slow (5 s timeout) or answers 500, the
+gate prints `GATE webhook: ... (ignored)` on stderr and carries on. The feed cannot change a
+verdict: a status pipe that can turn a green run red is worse than no status pipe.
+
+### The event
+
+One JSON object per POST, `content-type: application/json`:
+
+```json
+{
+  "schema_version": 1,
+  "event": "stage.end",
+  "run_id": "gh-20234123456-1",
+  "repo": "wasla-demo/dark-factory-store",
+  "sha": "62e1a7c",
+  "stage": "holdout",
+  "status": "fail",
+  "duration_ms": 41230,
+  "failing_scenarios": [".holdout.tests.test_acceptance_cart::test_adding_twice_accumulates"],
+  "timestamp": "2026-12-15T12:34:56Z",
+  "run_url": "https://github.com/wasla-demo/dark-factory-store/actions/runs/20234123456"
+}
+```
+
+| field | what it holds |
+| --- | --- |
+| `schema_version` | `1`. Bump it only if the shape changes. |
+| `event` | `stage.start`, `stage.end` or `run.verdict`. |
+| `run_id` | `gh-<run id>-<attempt>` on Actions, `local-<random>` off it. Identical in every event of one run, so it is the grouping key. |
+| `repo` | `owner/name` from `GITHUB_REPOSITORY`, or `dark-factory-store` locally. |
+| `sha` | the short commit sha the gate ran against. |
+| `stage` | the stage name, `null` on the verdict event. |
+| `status` | `running` on `stage.start`; `pass`, `fail` or `skipped` on `stage.end`; `pass` or `fail` on `run.verdict`. |
+| `duration_ms` | that stage's wall clock in ms, `null` on start and on the verdict. |
+| `failing_scenarios` | the holdout stage only, and only when it failed: the ids of the acceptance tests that failed. `[]` everywhere else. Never test bodies, assertion text or test output, which stay in the gate log. |
+| `timestamp` | UTC, second precision. |
+| `run_url` | link to the Actions run, `null` when the env vars are not there. |
+
+A six-stage pull request run emits thirteen: `stage.start` and `stage.end` for each of the six,
+then one `run.verdict`. A push to `main` runs four stages, so nine.
+
+The scenario id is JUnit's own id for the test: module path, then the test name. It says which
+scenario broke and nothing about what it asserted.
+
+### `gate-status.json`
+
+The same thing in one file: the envelope, the verdict, and every event in the order it happened.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "gh-20234123456-1",
+  "repo": "wasla-demo/dark-factory-store",
+  "sha": "62e1a7c",
+  "run_url": "https://github.com/wasla-demo/dark-factory-store/actions/runs/20234123456",
+  "verdict": "FAIL",
+  "started_at": "2026-12-15T12:34:00Z",
+  "finished_at": "2026-12-15T12:36:41Z",
+  "webhook_configured": true,
+  "events": [
+    { "schema_version": 1, "event": "stage.start", "stage": "secrets", "status": "running", "...": "..." }
+  ]
+}
+```
+
+`verdict` is `PASS` only when every stage that ran passed, and a skipped stage is not a pass.
+
+### Point it at an n8n Webhook node
+
+The payload is plain JSON and nothing in it is GitHub-specific except `run_url`, so any endpoint
+that takes a POST will do. n8n, since you run it yourself:
+
+1. New workflow, add a **Webhook** node. HTTP Method `POST`, path `dark-factory-gate`, and set
+   **Respond** to `Immediately`. The default (`When Last Node Finishes`) holds the request open
+   for the whole workflow, and the gate only waits 5 s.
+2. Activate the workflow and copy the production URL, `https://<your-n8n>/webhook/dark-factory-gate`
+   (while you are still building it, the test URL `.../webhook-test/dark-factory-gate` also works).
+3. GitHub, this repo: Settings > Secrets and variables > Actions > New repository secret, name
+   `GATE_WEBHOOK_URL`, value that URL. Secrets are write-only and a fork's PR never sees them; the
+   gate then runs with no feed, exactly as it does locally.
+4. In n8n the event arrives as `$json.body`, so `{{ $json.body.event }}`, `{{ $json.body.run_id }}`,
+   `{{ $json.body.status }}` are the fields you branch on. The gate sends no credentials, so keep
+   the path hard to guess if the webhook is public.
+
+Two shapes worth wiring first: group by `run_id`, order by `timestamp`, and plot `duration_ms` per
+`stage` for a per-stage timeline; then one IF on `event = "run.verdict"` and `status = "fail"` for a
+single alert per red run, carrying `run_url` and `failing_scenarios`.
+
+Locally, the same thing against an n8n running on your machine:
+
+```bash
+GATE_WEBHOOK_URL=http://127.0.0.1:5678/webhook/dark-factory-gate \
+  python .gates/gates.py --only secrets,lint,types,unit
+```
+
+---
+
 ## The demo pull request
 
 `feature/cart-quantity` adds an explicit `quantity` to add-to-cart. The first commit passes all 23

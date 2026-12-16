@@ -18,6 +18,11 @@ name: gates
 # /health, runs the private acceptance suite against it over HTTP, and removes the
 # container. The suite imports nothing from this repo, so what it tests is the
 # built artefact, not a function the agent could have stubbed.
+#
+# Live status: the gate writes .gates/gate-status.json on every run, pass or fail,
+# and uploads it as the `gate-status` artifact. If the optional GATE_WEBHOOK_URL
+# secret exists, it also POSTs one JSON event per stage start, stage end and for
+# the final verdict. Unset, nothing leaves the runner and the run is unchanged.
 #   * pip downloads are cached by setup-python, docker layers by buildx in the
 #     Actions cache, and mypy/ruff keep their own caches
 #   * a new push to the same branch cancels the run in flight
@@ -125,6 +130,11 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GATE_DOCKER_CACHE: ${{ github.event_name == 'pull_request' && 'gha' || '' }}
+          # Optional, and empty when the secret does not exist (forks never get it).
+          # Any endpoint that accepts a JSON POST works: an n8n Webhook node, a
+          # small lambda, a URL that drops the body on the floor. Best effort by
+          # design, so a dead webhook cannot fail the gate.
+          GATE_WEBHOOK_URL: ${{ secrets.GATE_WEBHOOK_URL }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -146,3 +156,13 @@ jobs:
           name: gates-report
           path: .gates/report.json
           if-no-files-found: ignore
+
+      - name: Keep the live status
+        # Every run, red or green: the status file is written on every path out of
+        # the gate, including a stage that blows up.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-status
+          path: .gates/gate-status.json
+          if-no-files-found: warn
