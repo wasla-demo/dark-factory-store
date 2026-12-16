@@ -205,7 +205,6 @@ jobs:
             git file:///repo \
               --json \
               --no-update \
-              --log-level=error \
             > "$RESULTS/trufflehog.jsonl" || status=$?
           # 0 is nothing found, 183 is findings. Anything else is trufflehog
           # itself failing, and then there is no report to judge.
