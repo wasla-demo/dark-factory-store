@@ -58,6 +58,12 @@ env:
   GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
   SEMGREP_IMAGE: semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
   TRIVY_IMAGE: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  # The vulnerability database is fetched data, and it moves: three runs of the
+  # same image against a floating database reported three different CVE sets, so
+  # suppressions could never settle. This is pinned by digest, not by the ":2"
+  # tag. It is the trivy-db build published 2026-12-16T14:03:48Z, served
+  # anonymously from the public ECR mirror of aquasec/trivy-db.
+  TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db@sha256:c0cb1444c1f9f567dd90affaabe9615b542c52d3b4a301b13ad9e82b3b3ca860
   RESULTS: security-results
 
 jobs:
@@ -208,6 +214,7 @@ jobs:
             -v "$PWD:/src:ro" \
             -v "$PWD/$RESULTS:/out" \
             -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
             "$TRIVY_IMAGE" \
             fs /src \
               --scanners vuln,misconfig \
@@ -227,6 +234,7 @@ jobs:
             -v "$PWD:/src:ro" \
             -v "$PWD/$RESULTS:/out" \
             -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
             "$TRIVY_IMAGE" \
             fs /src \
               --scanners vuln,misconfig \
@@ -273,6 +281,7 @@ jobs:
             --memory 2g --cpus 2 --pids-limit 256 \
             -v "$PWD/$RESULTS:/out" \
             -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
             "$TRIVY_IMAGE" \
             image --input /out/image.tar \
               --scanners vuln \
@@ -291,6 +300,7 @@ jobs:
             --memory 2g --cpus 2 --pids-limit 256 \
             -v "$PWD/$RESULTS:/out" \
             -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
             "$TRIVY_IMAGE" \
             image --input /out/image.tar \
               --scanners vuln \
