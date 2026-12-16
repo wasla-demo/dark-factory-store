@@ -83,10 +83,14 @@ jobs:
 
       - name: The gate itself must not change inside a pull request
         if: github.event_name == 'pull_request'
+        env:
+          # The base ref comes from the pull request, so it is handed to the
+          # script as a value, never pasted into the script's own source.
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          base="origin/${{ github.base_ref }}"
-          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${{ github.base_ref }}"
+          base="origin/$BASE_REF"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
           changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows)"
           if [ -z "$changed" ]; then
             echo "gate files untouched by this pull request"
