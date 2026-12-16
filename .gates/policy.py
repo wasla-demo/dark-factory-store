@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""The decision layer: turn scanner findings into pass, warn or block.
+
+    python .gates/policy.py --gitleaks gitleaks.json --semgrep semgrep.json \
+        --trivy trivy.json --json-report policy.json --summary summary.md
+
+Three outcomes, one per finding and one for the run:
+
+    pass    nothing to say about it
+    warn    it shows on the pull request and the run stays green
+    block   the run fails
+
+Two rules are hard-coded here and no file can reach them:
+
+    * a verified secret (a rule that only real credentials match: AWS key ids,
+      private key blocks, GitHub and Slack tokens) is always block, and no
+      suppression applies to it;
+    * a CRITICAL vulnerability with a fixed version published is always block,
+      for the same reason: there is a known fix, so there is no argument.
+
+Everything else is decided by .gates/security-policy.json, which lives in the
+gate, so changing a threshold is a change to the gate and needs the label like
+any other.
+
+Suppressions live in .gates/suppressions.json. An entry names one fingerprint, a
+reason from the fixed list in the policy file, and an expiry date no more than
+`max_days` away. An expired entry stops suppressing on its own, and the finding
+comes back as whatever the policy says, which is block for anything at or above
+the block threshold.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY_PATH = ROOT / ".gates" / "security-policy.json"
+SUPPRESSIONS_PATH = ROOT / ".gates" / "suppressions.json"
+
+SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
+
+# Verified credentials: the shape of the value is the credential. No policy file
+# and no suppression can downgrade these.
+VERIFIED_SECRET_RULES = {
+    "aws-access-token",
+    "aws-access-key-id",
+    "private-key",
+    "github-pat",
+    "github-fine-grained-pat",
+    "github-oauth",
+    "github-app-token",
+    "slack-access-token",
+    "slack-bot-token",
+    "slack-webhook-url",
+    "gitlab-pat",
+    "stripe-access-token",
+}
+
+# Rule id -> (category, file level). Two scanners that flag the same underlying
+# problem share a category, and a file-level category fingerprints on the file
+# alone, so the same issue from two tools collapses into one finding.
+CATEGORIES: list[tuple[str, str, bool]] = [
+    ("dockerfile.security.missing-user", "container.root-user", True),
+    ("DS-0002", "container.root-user", True),
+    ("run-shell-injection", "ci.shell-injection", False),
+    ("github-actions-mutable-action-tag", "ci.unpinned-action", False),
+    ("use-defused-xml", "python.unsafe-xml", False),
+    ("dynamic-urllib-use", "python.dynamic-url", False),
+]
+
+
+class PolicyError(Exception):
+    """Anything that stops the layer from deciding: the run fails, never passes."""
+
+
+def fingerprint(category: str, path: str, anchor: str) -> str:
+    """A stable identity for one finding.
+
+    It contains no line number for anything file-level, and for a secret the
+    anchor is a hash of the secret value, so the same secret keeps its identity
+    even when it moves down a file.
+    """
+    return hashlib.sha256(f"{category}|{path}|{anchor}".encode()).hexdigest()[:16]
+
+
+def classify(rule_id: str) -> tuple[str, bool]:
+    for prefix, category, file_level in CATEGORIES:
+        if rule_id.startswith(prefix):
+            return category, file_level
+    return rule_id, False
+
+
+def load_policy(path: Path = POLICY_PATH) -> dict:
+    if not path.exists():
+        raise PolicyError(f"{path.name} is missing, so no finding can be judged")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PolicyError(f"{path.name} is not readable JSON: {exc}") from exc
+    verdict = raw.get("verdict") or {}
+    block_at = str(verdict.get("block_at_or_above", "")).lower()
+    warn_at = str(verdict.get("warn_at_or_above", "")).lower()
+    if block_at not in SEVERITY_ORDER or warn_at not in SEVERITY_ORDER:
+        raise PolicyError(f"{path.name} needs verdict.block_at_or_above and warn_at_or_above")
+    if SEVERITY_ORDER.index(warn_at) > SEVERITY_ORDER.index(block_at):
+        raise PolicyError(f"{path.name}: warn_at_or_above is above block_at_or_above")
+    suppressions = raw.get("suppressions") or {}
+    reasons = suppressions.get("reasons")
+    max_days = suppressions.get("max_days")
+    if not isinstance(reasons, list) or not reasons:
+        raise PolicyError(f"{path.name} needs a non-empty suppressions.reasons list")
+    if not isinstance(max_days, int) or max_days <= 0:
+        raise PolicyError(f"{path.name} needs suppressions.max_days as a positive integer")
+    return {"block_at": block_at, "warn_at": warn_at, "reasons": reasons, "max_days": max_days}
+
+
+def load_suppressions(policy: dict, path: Path = SUPPRESSIONS_PATH) -> dict[str, dict]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PolicyError(f"{path.name} is not readable JSON: {exc}") from exc
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        raise PolicyError(f"{path.name} has no entries list")
+    today = date.today()
+    ceiling = today + timedelta(days=int(policy["max_days"]))
+    clean: dict[str, dict] = {}
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise PolicyError(f"suppression {index} is not an object")
+        for key in ("fingerprint", "reason", "expires"):
+            if not str(entry.get(key) or "").strip():
+                raise PolicyError(f"suppression {index} is missing {key}")
+        if entry["reason"] not in policy["reasons"]:
+            raise PolicyError(
+                f"suppression {index} uses reason {entry['reason']!r}, "
+                f"which is not in {', '.join(policy['reasons'])}"
+            )
+        try:
+            expires = date.fromisoformat(str(entry["expires"]))
+        except ValueError as exc:
+            raise PolicyError(f"suppression {index} has an expiry that is not a date") from exc
+        if expires > ceiling:
+            raise PolicyError(
+                f"suppression {index} expires after the {policy['max_days']}-day ceiling"
+            )
+        digest = str(entry["fingerprint"]).strip().lower()
+        if len(digest) != 16 or any(c not in "0123456789abcdef" for c in digest):
+            raise PolicyError(
+                f"suppression {index} has a fingerprint that is not 16 hex characters"
+            )
+        if digest in clean:
+            raise PolicyError(f"suppression {index} repeats a fingerprint")
+        clean[digest] = {"reason": entry["reason"], "expires": expires, "index": index}
+    return clean
+
+
+def normalise_gitleaks(path: Path) -> list[dict]:
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    findings = []
+    for row in rows if isinstance(rows, list) else []:
+        rule = str(row.get("RuleID") or "unknown")
+        secret = str(row.get("Secret") or row.get("Match") or "")
+        findings.append(
+            {
+                "tool": "gitleaks",
+                "rule": rule,
+                "path": str(row.get("File") or ""),
+                "line": int(row.get("StartLine") or 0),
+                "severity": "high",
+                "message": str(row.get("Description") or "possible credential"),
+                "anchor": hashlib.sha256(secret.encode()).hexdigest()[:16],
+                "verified": rule in VERIFIED_SECRET_RULES,
+                "fixable": False,
+            }
+        )
+    return findings
+
+
+def normalise_semgrep(path: Path) -> list[dict]:
+    raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    findings = []
+    for row in raw.get("results") or []:
+        extra = row.get("extra") or {}
+        severity = str(extra.get("severity") or "WARNING").lower()
+        severity = {"error": "high", "warning": "medium", "info": "info"}.get(severity, "medium")
+        findings.append(
+            {
+                "tool": "semgrep",
+                "rule": str(row.get("check_id") or "unknown"),
+                "path": str(row.get("path") or ""),
+                "line": int(((row.get("start") or {}).get("line")) or 0),
+                "severity": severity,
+                "message": str(extra.get("message") or "").splitlines()[0][:200],
+                "anchor": "",
+                "verified": False,
+                "fixable": False,
+            }
+        )
+    return findings
+
+
+def normalise_trivy(path: Path) -> list[dict]:
+    raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    findings = []
+    for result in raw.get("Results") or []:
+        target = str(result.get("Target") or "")
+        for vuln in result.get("Vulnerabilities") or []:
+            fixed = str(vuln.get("FixedVersion") or "").strip()
+            findings.append(
+                {
+                    "tool": "trivy",
+                    "rule": str(vuln.get("VulnerabilityID") or "CVE-unknown"),
+                    "path": target,
+                    "line": 0,
+                    "severity": str(vuln.get("Severity") or "UNKNOWN").lower(),
+                    "message": f"{vuln.get('PkgName')} {vuln.get('InstalledVersion')}"
+                    + (f" -> {fixed}" if fixed else ", no fix published"),
+                    "anchor": str(vuln.get("PkgName") or ""),
+                    "verified": False,
+                    "fixable": bool(fixed),
+                }
+            )
+        for misconfig in result.get("Misconfigurations") or []:
+            cause = misconfig.get("CauseMetadata") or {}
+            findings.append(
+                {
+                    "tool": "trivy",
+                    "rule": str(misconfig.get("ID") or "MISCONFIG"),
+                    "path": str(misconfig.get("Target") or target),
+                    "line": int(cause.get("StartLine") or 0),
+                    "severity": str(misconfig.get("Severity") or "UNKNOWN").lower(),
+                    "message": str(misconfig.get("Title") or ""),
+                    "anchor": "",
+                    "verified": False,
+                    "fixable": False,
+                }
+            )
+    return findings
+
+
+def decide(
+    findings: list[dict], policy: dict, suppressions: dict[str, dict], today: date
+) -> list[dict]:
+    for finding in findings:
+        category, file_level = classify(finding["rule"])
+        finding["category"] = category
+        finding["fingerprint"] = fingerprint(
+            category,
+            finding["path"],
+            "" if file_level else finding["anchor"] or str(finding["line"]),
+        )
+        finding["verdict"] = "pass"
+        finding["why"] = ""
+
+        # Hard rules first: no policy file and no suppression reaches these.
+        if finding["verified"]:
+            finding["verdict"] = "block"
+            finding["why"] = "hard rule: verified secret"
+            continue
+        if finding["fixable"] and finding["severity"] == "critical":
+            finding["verdict"] = "block"
+            finding["why"] = "hard rule: CRITICAL with a published fix"
+            continue
+
+        suppression = suppressions.get(finding["fingerprint"])
+        if suppression and suppression["expires"] >= today:
+            finding["verdict"] = "suppressed"
+            finding["why"] = f"suppressed until {suppression['expires']} ({suppression['reason']})"
+            continue
+        if suppression:
+            finding["why"] = f"suppression expired on {suppression['expires']}"
+
+        rank = (
+            SEVERITY_ORDER.index(finding["severity"])
+            if finding["severity"] in SEVERITY_ORDER
+            else -1
+        )
+        if rank >= SEVERITY_ORDER.index(policy["block_at"]):
+            finding["verdict"] = "block"
+            finding["why"] = finding["why"] or f"severity {finding['severity']} at or above block"
+        elif rank >= SEVERITY_ORDER.index(policy["warn_at"]):
+            finding["verdict"] = "warn"
+            finding["why"] = finding["why"] or f"severity {finding['severity']} at or above warn"
+    return findings
+
+
+def collapse(findings: list[dict]) -> list[dict]:
+    """One row per fingerprint. The worst verdict wins, then the highest severity."""
+    order = {"block": 0, "warn": 1, "pass": 2, "suppressed": 3}
+    merged: dict[str, dict] = {}
+    for finding in findings:
+        key = finding["fingerprint"]
+        current = merged.get(key)
+        if current is None:
+            merged[key] = dict(finding, tools=[finding["tool"]])
+            continue
+        current["tools"].append(finding["tool"])
+        if order[finding["verdict"]] < order[current["verdict"]]:
+            kept_tools = current["tools"]
+            merged[key] = dict(finding, tools=kept_tools)
+        elif SEVERITY_ORDER.index(finding["severity"]) > SEVERITY_ORDER.index(current["severity"]):
+            current["severity"] = finding["severity"]
+    for row in merged.values():
+        row["tools"] = sorted(set(row["tools"]))
+    return sorted(
+        merged.values(), key=lambda row: (order[row["verdict"]], row["path"], row["line"])
+    )
+
+
+def annotate(rows: list[dict]) -> None:
+    """GitHub annotations: a warn shows on the pull request, a block fails it."""
+    for row in rows:
+        if row["verdict"] not in ("warn", "block"):
+            continue
+        level = "error" if row["verdict"] == "block" else "warning"
+        where = f" file={row['path']}" + (f",line={row['line']}" if row["line"] else "")
+        tools = "+".join(row["tools"])
+        text = (
+            f"[{tools}] {row['rule']} ({row['severity']}): {row['message']} "
+            f"[{row['fingerprint']}]"
+        )
+        print(f"::{level}{where}::{text}")
+
+
+def render(rows: list[dict], policy: dict) -> str:
+    counts = {name: 0 for name in ("block", "warn", "suppressed", "pass")}
+    for row in rows:
+        counts[row["verdict"]] += 1
+    lines = [
+        "## security gate",
+        "",
+        f"**{counts['block']} block, {counts['warn']} warn, {counts['suppressed']} suppressed, "
+        f"{counts['pass']} pass.** Verdict: " + ("**BLOCK**" if counts["block"] else "**PASS**"),
+        "",
+        f"Policy: block at `{policy['block_at']}` or above, "
+        f"warn at `{policy['warn_at']}` or above. "
+        "Verified secrets and fixable CRITICAL CVEs block regardless of this file.",
+        "",
+        "| verdict | tool | rule | where | severity | fingerprint | why |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        where = f"`{row['path']}`" + (f":{row['line']}" if row["line"] else "")
+        lines.append(
+            f"| {row['verdict']} | {'+'.join(row['tools'])} | `{row['rule']}` | {where} "
+            f"| {row['severity']} | `{row['fingerprint']}` | {row['why']} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Judge scanner findings against the policy")
+    parser.add_argument("--gitleaks", type=Path)
+    parser.add_argument("--semgrep", type=Path)
+    parser.add_argument("--trivy", type=Path)
+    parser.add_argument("--json-report", type=Path)
+    parser.add_argument("--summary", type=Path)
+    args = parser.parse_args(argv)
+
+    try:
+        policy = load_policy()
+        suppressions = load_suppressions(policy)
+        findings: list[dict] = []
+        if args.gitleaks:
+            findings += normalise_gitleaks(args.gitleaks)
+        if args.semgrep:
+            findings += normalise_semgrep(args.semgrep)
+        if args.trivy:
+            findings += normalise_trivy(args.trivy)
+        rows = collapse(decide(findings, policy, suppressions, date.today()))
+    except PolicyError as exc:
+        print(f"::error::policy layer cannot decide: {exc}")
+        print(f"policy layer cannot decide: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"::error::scanner output is unreadable: {exc}")
+        return 2
+
+    annotate(rows)
+    summary = render(rows, policy)
+    print(summary)
+    if args.summary:
+        args.summary.write_text(summary, encoding="utf-8")
+    if args.json_report:
+        args.json_report.write_text(
+            json.dumps(
+                {
+                    "verdict": "block" if any(r["verdict"] == "block" for r in rows) else "pass",
+                    "policy": policy,
+                    "findings": rows,
+                },
+                indent=2,
+                default=str,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return 1 if any(row["verdict"] == "block" for row in rows) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
