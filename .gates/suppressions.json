@@ -15,6 +15,76 @@
       "expires": "2027-03-01",
       "owner": "wasla-demo",
       "note": "judge harness fixture constant, judge/tests/test_security.py:8 (fingerprint taken from the run)"
+    },
+    {
+      "fingerprint": "82c44df655306af2",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-78410 in libblkid1 2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "42dffe0a5bd855aa",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-78409 in libblkid1 2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "9d70f4f6291d5769",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-78408 in libblkid1 2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "040b317ae12183aa",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-76642 in libblkid1 2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "dcd34e2bd8f7c8b5",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-54369 in libacl1 2.3.2-2+b1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "420aa357640f0531",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-91094 in dpkg 1.22.22, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "6155cd2bd53531fa",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-78410 in bsdutils 1:2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "e49007343553f94e",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-78409 in bsdutils 1:2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "ec3cd1ac9647e74f",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-78408 in bsdutils 1:2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
+    },
+    {
+      "fingerprint": "8297c0ae34fa46a1",
+      "reason": "upstream-fix-pending",
+      "expires": "2027-03-16",
+      "owner": "wasla-demo",
+      "note": "CVE-2026-76642 in bsdutils 1:2.41.5-0+deb13u1, Debian 13.8 base layer, no fix published upstream; changing the base image is the real remedy, not a change in this repo (fingerprint taken from run 49850743982)"
     }
   ]
 }
