@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from service.payload import Delivery  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 REPO = "wasla-demo/dark-factory-store"
-SECRET = "test-secret-0123456789abcdef0123456789"
+SECRET = "test-" + secrets.token_hex(24)  # generated, never a credential literal
 
 
 @pytest.fixture

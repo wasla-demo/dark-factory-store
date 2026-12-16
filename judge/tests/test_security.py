@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import secrets
+
 import pytest
 from service.security import MAX_BODY_BYTES, sign, verify
 
-SECRET = "s3cret-0123456789abcdef0123456789"
+SECRET = "test-" + secrets.token_hex(24)
 
 
 def test_signed_body_is_accepted() -> None:
