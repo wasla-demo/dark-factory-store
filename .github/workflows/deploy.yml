@@ -1,17 +1,29 @@
 name: deploy-and-probe
 
 # The only workflow in this repository that touches a running system, and the only
-# way in is a gate that already passed: workflow_run fires on a completed run of
-# gates or security-gate, and the job refuses anything that is not a success on
-# main. A failing pull request therefore never reaches a deployment.
+# way in is a gate that already passed.
+#
+# It triggers on security-gate alone, not on both gates, so one merge produces one
+# deployment instead of two. The gates workflow is still a condition: the first
+# step asks the API whether the gates run for the same commit also succeeded, and
+# the job stops if it did not. A failing pull request never reaches a deployment.
+#
+# workflow_dispatch exists so a deployment can be retried after a secret or a
+# variable changes, without pushing an empty commit to main.
 on:
   workflow_run:
-    workflows: [gates, security-gate]
+    workflows: [security-gate]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: commit to deploy; empty means the current tip of main
+        required: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: deploy-main
@@ -29,10 +41,13 @@ jobs:
   deploy:
     name: deploy (coolify)
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_branch == 'main'
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      sha: ${{ steps.gates.outputs.sha }}
     steps:
       - name: Check the target is configured
         run: |
@@ -49,6 +64,47 @@ jobs:
           fi
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+
+      - name: Confirm the gates run for this commit also succeeded
+        id: gates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          # workflow_dispatch carries no payload, so the commit is resolved here:
+          # the one that was asked for, or the tip of main.
+          sha="${GATED_SHA:-}"
+          if [ -z "$sha" ]; then
+            sha="${DISPATCH_SHA:-}"
+          fi
+          if [ -z "$sha" ]; then
+            sha="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" --max-time 60 \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/main" | jq -r '.sha // empty')"
+          fi
+          if [ -z "$sha" ]; then
+            echo "::error::could not resolve a commit to deploy"
+            exit 1
+          fi
+          echo "gated commit: $sha"
+          echo "GATED_SHA=$sha" >> "$GITHUB_ENV"
+
+          # Both gates have to be green on that exact commit. security-gate already
+          # ran for it by definition; this is the gates half of the condition.
+          runs="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" --max-time 60 \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/gates.yml/runs?per_page=100")"
+          ok="$(printf '%s' "$runs" | jq -r --arg sha "$sha" \
+            '[.workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | length')"
+          if [ "${ok:-0}" -lt 1 ]; then
+            echo "::error::the gates workflow has no successful run for $sha, so this commit is not deployable"
+            printf '%s' "$runs" | jq -r --arg sha "$sha" \
+              '.workflow_runs[] | select(.head_sha == $sha) | "\(.id) \(.status) \(.conclusion)"' || true
+            exit 1
+          fi
+          echo "gates: $ok successful run(s) for $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Normalise the Coolify base URL
         run: |
@@ -156,6 +212,8 @@ jobs:
       - name: Read /health, check the commit, and check the leak paths
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          # The deploy job resolved this, including for a manual run.
+          GATED_SHA: ${{ needs.deploy.outputs.sha }}
         run: |
           set -euo pipefail
           app="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
