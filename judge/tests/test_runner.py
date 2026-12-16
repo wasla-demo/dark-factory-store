@@ -188,7 +188,7 @@ def test_a_hanging_suite_is_killed_by_the_wall_clock(
     assert suite_step.exit_code == 124
 
 
-def test_a_missing_holdout_suite_fails_before_anything_runs(
+def test_a_missing_holdout_suite_fails_before_the_app_is_started(
     config: Config, delivery, tmp_path: Path
 ) -> None:
     empty = tmp_path / "empty"
@@ -197,7 +197,9 @@ def test_a_missing_holdout_suite_fails_before_anything_runs(
     outcome = Runner(broken).run(delivery, tmp_path / "report")
     assert outcome.conclusion == "failure"
     assert "private suite is missing" in outcome.reason
-    assert calls(tmp_path) == []
+    # The scans still run first: they are stages 2 to 4 and the holdout is stage 5.
+    assert not any(call[0] == "run" and "--detach" in call for call in calls(tmp_path))
+    assert not any("pytest" in call for call in calls(tmp_path))
 
 
 def test_junit_helpers_ignore_a_missing_file(tmp_path: Path) -> None:

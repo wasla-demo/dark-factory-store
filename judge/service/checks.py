@@ -26,6 +26,7 @@ context name is the one branch protection requires.
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import time
 import urllib.error
@@ -47,9 +48,13 @@ class CheckError(RuntimeError):
 def github_token(config: Config) -> str:
     """A static token, or one minted by a command (a GitHub App helper, `gh auth token`)."""
     if config.github_token_command:
+        # Split into an argument list and never hand it to a shell: the value comes
+        # from the operator's .env, and a token helper that could be made to run a
+        # shell command is a bigger door than it closes. The setting is a command
+        # and its arguments, not a shell line.
         completed = subprocess.run(
-            config.github_token_command,
-            shell=True,
+            shlex.split(config.github_token_command),
+            shell=False,
             capture_output=True,
             text=True,
             timeout=60,
@@ -64,34 +69,66 @@ def github_token(config: Config) -> str:
     return config.github_token
 
 
+FINDINGS_IN_CHECK = 20
+
+
+def _finding_lines(outcome: Outcome, limit: int = FINDINGS_IN_CHECK) -> list[str]:
+    """Stable ids only: no matched text, no secret, no assertion, no advisory prose."""
+    lines: list[str] = []
+    for finding in outcome.findings[:limit]:
+        engines = finding.engine
+        if finding.also_reported_by:
+            engines = "+".join((finding.engine,) + finding.also_reported_by)
+        state = "new" if finding.new else "known"
+        lines.append(
+            f"- `{finding.id}` {finding.severity} {engines}/{finding.rule} "
+            f"`{finding.path}` ({state})"
+        )
+    extra = len(outcome.findings) - limit
+    if extra > 0:
+        lines.append(f"- and {extra} more in the report on the judge host")
+    return lines
+
+
 def check_output(outcome: Outcome, delivery: Delivery) -> tuple[str, str]:
     """(title, summary). The summary names what broke, never what it asserted."""
     if outcome.conclusion == "success":
         counts = outcome.counts or {}
         title = f"External judge: PASS ({counts.get('passed', 0)} scenarios)"
         summary = (
-            f"The private acceptance suite passed against `{delivery.image}`"
+            f"The security stages and the private acceptance suite passed against "
+            f"`{delivery.image}`"
             + (f" (`{outcome.image_digest}`)" if outcome.image_digest else "")
             + f": {counts.get('passed', 0)} scenarios, none skipped.\n\n"
+            f"Stages, in order: {' -> '.join(outcome.stage_order) or 'not recorded'}.\n\n"
             f"Judged off GitHub, on the judge host. Reason: {outcome.reason}."
         )
         return title, summary
 
     failing = outcome.failing_scenarios
-    title = (
-        f"External judge: FAIL ({len(failing)} failing scenario(s))"
-        if failing
-        else "External judge: FAIL"
-    )
+    findings = outcome.findings
+    if findings:
+        title = f"External judge: FAIL ({len(findings)} finding(s))"
+    elif failing:
+        title = f"External judge: FAIL ({len(failing)} failing scenario(s))"
+    else:
+        title = "External judge: FAIL"
     lines = [
         f"The judge could not certify `{delivery.image}`: {outcome.reason}.",
         "",
     ]
+    if findings:
+        lines.append("Findings (id, severity, engine/rule, path):")
+        lines.extend(_finding_lines(outcome))
+        lines.append("")
     if failing:
         lines.append("Failing scenarios:")
         lines.extend(f"- `{scenario}`" for scenario in failing)
         lines.append("")
-    lines.append("Assertion text and logs stay on the judge host, not in this check.")
+    if outcome.stage_order:
+        lines.append(f"Stages that ran, in order: {' -> '.join(outcome.stage_order)}.")
+        lines.append("")
+    lines.append("Matched text, test output and logs stay on the judge host, not in this check.")
     return title, "\n".join(lines)
 
 
@@ -118,7 +155,10 @@ def status_payload(config: Config, delivery: Delivery, outcome: Outcome) -> dict
         description = f"{counts.get('passed', 0)} acceptance scenarios passed"
     else:
         description = outcome.reason
-        if outcome.failing_scenarios:
+        if outcome.findings:
+            first = outcome.findings[0]
+            description = f"{len(outcome.findings)} finding(s): {first.rule} in {first.path}"
+        elif outcome.failing_scenarios:
             description = f"{description}: {', '.join(outcome.failing_scenarios)}"
     return {
         "state": "success" if outcome.conclusion == "success" else "failure",

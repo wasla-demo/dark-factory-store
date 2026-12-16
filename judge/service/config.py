@@ -11,6 +11,20 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# Pinned by digest, never by tag: a tag can be moved under you. These are the
+# defaults; judge/.env overrides each one, and the semgrep rules carry the image
+# they were proven against in judge/rules/semgrep/LOCK.json.
+GITLEAKS_IMAGE = (
+    "zricethezav/gitleaks@sha256:"
+    "c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+)
+SEMGREP_IMAGE = (
+    "semgrep/semgrep@sha256:" "53864f6c866bafe12fb1563940bae79512eef9fa910c5ffd560cb9465ca3a34e"
+)
+TRIVY_IMAGE = (
+    "aquasec/trivy@sha256:" "6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+)
+
 
 class ConfigError(RuntimeError):
     """A required setting is missing or unusable. Raised at startup, on purpose."""
@@ -60,6 +74,25 @@ class Config:
     # service
     admin_token: str
     port: int
+    # the commit the scanners read
+    source_remote_template: str = "https://github.com/{repo}.git"
+    source_timeout_seconds: int = 300
+    # the security stages: three engines, each pinned by digest
+    gitleaks_image: str = GITLEAKS_IMAGE
+    semgrep_image: str = SEMGREP_IMAGE
+    trivy_image: str = TRIVY_IMAGE
+    scanner_timeout_seconds: int = 600
+    trivy_cache_dir: Path = Path("/var/lib/judge/trivy-cache")
+    trivy_db_max_age_hours: int = 24
+    # where the pinned semgrep rules are copied to, so the scan container can mount
+    # them from a host path (the image's own copy is the source of truth)
+    rules_dir: Path = Path("/var/lib/judge/rules")
+    rules_image_dir: Path = Path("/app/rules")
+    # the advisory LLM layer: off unless a key is configured
+    advisor_enabled: bool = True
+    advisor_api_key: str = ""
+    advisor_model: str = ""
+    advisor_api_base: str = "https://api.anthropic.com"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -123,6 +156,24 @@ class Config:
             store_admin_token=_env("JUDGE_STORE_ADMIN_TOKEN"),
             admin_token=_env("JUDGE_ADMIN_TOKEN"),
             port=_int("JUDGE_PORT", 8080),
+            source_remote_template=_env(
+                "JUDGE_SOURCE_REMOTE_TEMPLATE", "https://github.com/{repo}.git"
+            ),
+            source_timeout_seconds=_int("JUDGE_SOURCE_TIMEOUT_SECONDS", 300),
+            gitleaks_image=_env("JUDGE_GITLEAKS_IMAGE", cls.gitleaks_image),
+            semgrep_image=_env("JUDGE_SEMGREP_IMAGE", cls.semgrep_image),
+            trivy_image=_env("JUDGE_TRIVY_IMAGE", cls.trivy_image),
+            scanner_timeout_seconds=_int("JUDGE_SCANNER_TIMEOUT_SECONDS", 600),
+            trivy_cache_dir=Path(
+                _env("JUDGE_TRIVY_CACHE_DIR", str(data_dir / "trivy-cache"))
+            ).expanduser(),
+            trivy_db_max_age_hours=_int("JUDGE_TRIVY_DB_MAX_AGE_HOURS", 24),
+            rules_dir=Path(_env("JUDGE_RULES_DIR", str(data_dir / "rules"))).expanduser(),
+            rules_image_dir=Path(_env("JUDGE_RULES_IMAGE_DIR", "/app/rules")).expanduser(),
+            advisor_enabled=_env("JUDGE_ADVISOR", "on").lower() not in ("0", "off", "false", "no"),
+            advisor_api_key=_env("JUDGE_ADVISOR_API_KEY") or _env("ANTHROPIC_API_KEY"),
+            advisor_model=_env("JUDGE_ADVISOR_MODEL"),
+            advisor_api_base=_env("JUDGE_ADVISOR_API_BASE", "https://api.anthropic.com"),
         )
 
     def runs_dir(self) -> Path:

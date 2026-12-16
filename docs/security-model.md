@@ -1,10 +1,11 @@
 # Security model: what makes the judge out of reach
 
 Short version: the acceptance tests live in a repository the coding agent cannot authenticate to,
-the verdict is written by a service on your own machine, and the thing that builds the image has no
+the verdict is written by a service on your own machine, the commit and the image are scanned by
+three pinned engines before the suite is allowed to run, and the thing that builds the image has no
 way to write that verdict.
 
-## The four boundaries
+## The five boundaries
 
 ### 1. Repository boundary
 
@@ -49,6 +50,43 @@ has no step that can create it, no permission that would let it (`packages: writ
 request does not produce a pass either: branch protection requires that name, so a missing check
 leaves the pull request blocked.
 
+### 5. Scan boundary
+
+A verdict is not only "the suite passed". Before the holdout runs, three scanners read the commit
+and the image, in this order, and any finding stops the run there:
+
+| stage | engine | reads | mounted | network |
+| --- | --- | --- | --- | --- |
+| secrets | gitleaks | the commit | the commit, `:ro` | none |
+| code | semgrep | the same commit + the rules in this repo | the commit and the rules, `:ro` | none |
+| image | trivy | the pulled image, exported to a tar | the tar, `:ro` | none |
+
+- **The scanners never hold a credential.** The only thing they are given is the source and the
+  image. The judge fetches the commit itself, in the one step with a route off the box, verifies the
+  checkout is the sha the signed delivery named, and mounts the result read-only. A token, when one
+  is needed for a private repo, travels in the git process environment, never on a command line a log
+  would keep.
+- **The engines are pinned by digest**, not by tag, and the semgrep rules are pinned by sha256 in
+  `judge/rules/semgrep/LOCK.json`. The registry cannot hand the judge a different ruleset, and a pull
+  request cannot weaken a rule: the judge refuses a rules directory that does not match its lock, and
+  refuses a semgrep image the lock was not made for. A rule change is a change to this repository,
+  reviewed like any other.
+- **A scan that cannot run is a failure.** A container that will not start, a non-zero exit, a report
+  that is missing or unreadable, a vulnerability database that cannot be refreshed, a wall clock that
+  runs out: each one ends the run as `failure` with the reason naming the step. The old gate could
+  turn a check it could not perform into a pass; this one has no such path, and
+  `judge/tests/test_security_stages.py` asserts that one failure mode at a time.
+- **Findings are identified, not counted.** Every finding's id is derived from the rule, the file and
+  a hash of the matched context, never from a line number, so the same problem on a later commit is
+  the same finding with the same id. The judge remembers them per repo, so a report says "known since
+  `<sha>`" rather than "new" when a line has only moved. A secret is never part of that identity:
+  gitleaks runs with redaction on and only its redacted match is hashed.
+- **The advisory layer is inside the boundary, not above it.** It runs last, only with an API key,
+  and its output is written to the judge's disk and never to the check run. It cannot change a
+  verdict, its absence is never a failure, and the diff is withheld from it whenever a secret was
+  found. It reads attacker-written text, so it is treated as untrusted output from a tool, not as a
+  judge.
+
 ## The attack this design does not stop
 
 An agent that rewrites `.github/workflows/judge.yml` in the same pull request could push an image
@@ -76,7 +114,8 @@ protection against mistakes and shortcuts, not against an adversary.
   only.
 - The `secrets` gate stage scans every tracked file for private keys, GitHub tokens, AWS keys, API
   keys and hard-coded credential assignments, and fails on a hit. Run it before you push anything
-  that touches the judge.
+  that touches the judge. In the judge itself, gitleaks does the same job over the whole commit,
+  with its own rule set and redacted output, and a hit stops the run before the code scan starts.
 - `ADMIN_TOKEN` comes from the environment. The default `dev-admin-token` is for local use and the
   README says so. The judge generates a fresh one per run and passes it to the app and the suite
   only.

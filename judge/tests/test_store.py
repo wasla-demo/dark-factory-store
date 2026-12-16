@@ -63,3 +63,38 @@ def test_forget_lets_a_commit_be_judged_again(tmp_path: Path, delivery) -> None:
     _, created = store.claim(delivery, "2026-01-02T00:00:00Z")
     assert created
     store.close()
+
+
+def test_a_finding_that_only_moved_is_known_not_new(config, delivery) -> None:
+    """The id has no line number in it, so a second commit reports the same finding."""
+    from service.findings import make
+
+    store = RunStore(config.db_path())
+    first = make(
+        engine="gitleaks",
+        rule="generic-api-key",
+        path="app/config.py",
+        line=12,
+        severity="critical",
+        title="key",
+        context="API_KEY = REDACTED",
+    )
+    second = make(
+        engine="gitleaks",
+        rule="generic-api-key",
+        path="app/config.py",
+        line=64,
+        severity="critical",
+        title="key",
+        context="API_KEY = REDACTED",
+    )
+    recorded = store.record_findings(delivery.repo, "a" * 40, "2026-01-01T00:00:00Z", [first])
+    assert recorded[0].new is True
+    assert recorded[0].first_seen_sha == "a" * 40
+
+    again = store.record_findings(delivery.repo, "b" * 40, "2026-01-02T00:00:00Z", [second])
+    assert again[0].new is False, "a line shift must not make a finding look new"
+    assert again[0].first_seen_sha == "a" * 40
+    assert again[0].id == first.id
+    assert store.known_findings(delivery.repo) == 1
+    store.close()

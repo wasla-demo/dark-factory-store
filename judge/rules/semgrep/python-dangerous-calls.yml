@@ -1,0 +1,144 @@
+# Rules that catch the ways a Python service hands control to something it should not.
+#
+# Pinned in this repository on purpose: the judge mounts this directory read-only
+# and never fetches a rule set at run time, so the same commit produces the same
+# findings today and next year. Every rule here is ERROR or WARNING, and every one
+# of them blocks a merge (an INFO rule would be recorded but not block).
+#
+# How to change them: judge/scripts/update-semgrep-rules.sh, then commit both the
+# rule and LOCK.json.
+rules:
+  - id: wasla.python.eval-exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      eval()/exec() runs a string as code. If any part of the string can come from a
+      request it is remote code execution, and there is usually a dict lookup or a
+      literal that does the same job.
+    metadata:
+      category: security
+      confidence: HIGH
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: wasla.python.os-system
+    languages: [python]
+    severity: ERROR
+    message: >-
+      os.system()/os.popen() run a string through a shell. Use subprocess with an
+      argument list and no shell.
+    metadata:
+      category: security
+      confidence: HIGH
+    pattern-either:
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+
+  - id: wasla.python.subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: >-
+      subprocess with shell=True passes the command to a shell, so any interpolated
+      value is a command injection. Pass a list of arguments and drop shell=True.
+    metadata:
+      category: security
+      confidence: HIGH
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+
+  - id: wasla.python.sql-string-built
+    languages: [python]
+    severity: ERROR
+    message: >-
+      SQL built by interpolation or concatenation. Bind parameters instead: the
+      driver escapes them, and nothing else does.
+    metadata:
+      category: security
+      confidence: MEDIUM
+    patterns:
+      - pattern-either:
+          - pattern: $CUR.execute(f"...", ...)
+          - pattern: $CUR.execute("..." + $X, ...)
+          - pattern: $CUR.execute("..." % $X, ...)
+          - pattern: $CUR.executemany(f"...", ...)
+          - pattern: $CUR.executemany("..." + $X, ...)
+
+  - id: wasla.python.yaml-unsafe-load
+    languages: [python]
+    severity: ERROR
+    message: >-
+      yaml.load() without SafeLoader constructs arbitrary Python objects from the
+      document. Use yaml.safe_load(), or pass Loader=yaml.SafeLoader.
+    metadata:
+      category: security
+      confidence: HIGH
+    patterns:
+      - pattern: yaml.load($X)
+      - pattern-not: yaml.load($X, Loader=yaml.SafeLoader)
+      - pattern-not: yaml.load($X, yaml.SafeLoader)
+
+  - id: wasla.python.pickle-loads
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Unpickling data from outside the process runs code from whoever wrote it.
+      Use JSON, or sign the payload and verify the signature before unpickling.
+    metadata:
+      category: security
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: dill.loads(...)
+
+  - id: wasla.python.tar-extractall
+    languages: [python]
+    severity: WARNING
+    message: >-
+      extractall() trusts the archive's member paths, so an archive can write
+      outside the destination. Check each member with tarfile's data filter, or
+      extract one named file at a time.
+    metadata:
+      category: security
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: $TAR.extractall(...)
+      - pattern: tarfile.extractall(...)
+
+  - id: wasla.python.requests-no-timeout
+    languages: [python]
+    severity: WARNING
+    message: >-
+      A requests call with no timeout waits forever on a peer that never answers.
+      Pass timeout= (a tuple, for connect and read).
+    metadata:
+      category: reliability
+      confidence: MEDIUM
+    patterns:
+      - pattern: requests.$METHOD(...)
+      - pattern-not: requests.$METHOD(..., timeout=..., ...)
+
+  - id: wasla.python.httpx-no-timeout
+    languages: [python]
+    severity: WARNING
+    message: >-
+      An httpx call with no timeout waits forever on a peer that never answers.
+      Pass timeout= (a tuple, for connect and read).
+    metadata:
+      category: reliability
+      confidence: MEDIUM
+    patterns:
+      - pattern: httpx.$METHOD(...)
+      - pattern-not: httpx.$METHOD(..., timeout=..., ...)
+
+  - id: wasla.python.tempfile-mktemp
+    languages: [python]
+    severity: WARNING
+    message: >-
+      tempfile.mktemp() returns a name nobody has claimed, so another process can
+      create the file between the call and the open. Use NamedTemporaryFile or
+      mkstemp.
+    metadata:
+      category: security
+      confidence: MEDIUM
+    pattern: tempfile.mktemp(...)

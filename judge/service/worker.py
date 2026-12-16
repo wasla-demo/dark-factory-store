@@ -108,6 +108,15 @@ class JudgeWorker:
                 started_at=utc_now(),
                 finished_at=utc_now(),
             )
+        if outcome.findings:
+            # Stable ids, remembered per repo: a finding that has only moved down
+            # the file keeps its row, so the report says "known", not "new".
+            try:
+                outcome.findings = self.store.record_findings(
+                    delivery.repo, delivery.sha, utc_now(), outcome.findings
+                )
+            except Exception:  # the registry must never lose a verdict
+                log.exception("could not record findings for %s", delivery.sha)
         check, check_error = self._post_check(delivery, outcome)
         report_path, summary_path = write_report(self.config, delivery, outcome, check, check_error)
         self.store.finish(

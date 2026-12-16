@@ -1,40 +1,69 @@
-"""Pull the image by its commit tag, run it under hard limits, run the private suite.
+"""Pull the image by its commit tag, scan it, then run the private suite.
 
-The order is the argument for the whole design:
+The order is the argument for the whole design, and it is enforced here rather
+than described in a document:
 
-1. `pull` the image named by the delivery. The tag is the commit sha and the
-   payload check already refused anything else, so what runs is what GitHub
-   built for this commit, not a moving `latest`.
-2. `run` it with the limits below. The app container gets its own network
-   namespace with no route anywhere (`--network none`), a read-only root
-   filesystem with two small tmpfs mounts, a memory cap, a cpu cap, a pid cap,
-   no capabilities, and no way to gain any.
-3. `health` a second container joins the app's network namespace and polls
-   `/health` on loopback. Nothing is published to the host, so the app is not
-   reachable from this machine at all.
-4. `suite` a third container joins the same namespace, mounts the private
-   acceptance suite read-only, and runs it with pytest. It writes only its junit
-   file, into a directory this service owns.
-5. teardown, always, in a `finally`.
+    1. pull      the image named by the delivery, tagged with the commit
+    2. source    that commit, fetched and verified by sha, for the scanners to read
+    3. secrets   gitleaks over the commit            — any secret: fail, stop
+    4. code      semgrep over the same commit        — any blocking rule: fail, stop
+    5. image     trivy over the pulled image         — any fixable CVE: fail, stop
+    6. holdout   the black-box acceptance suite      — only if 3, 4 and 5 all passed
+    7. advisory  an LLM reads the diff and the findings and writes notes; it can
+                 never change the verdict, and with no API key it does not run
 
-Any failure in any step is a failure verdict. There is no path here that returns
-success because something could not be checked.
+`STAGE_ORDER` below is that list, and `_enter` refuses to run a stage out of
+order, so a future edit that moves the holdout above a scan fails in the tests
+and at run time instead of quietly judging an unscanned commit.
+
+Every step is also fail-closed in the same way. A container that will not start,
+a scanner that exits non-zero, a report that is missing or unreadable, a database
+that cannot be refreshed, a wall clock that runs out: each one ends the run as a
+failure with the reason naming the step. Nothing here turns "could not check"
+into "passed", which is the defect this replaced.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import advisory as advisory_module
 from .config import Config
+from .findings import Deduped, Finding, ScanError, blocking, deduplicate
+from .findings import counts as finding_counts
 from .payload import Delivery
+from .runner_types import Outcome, Step, utc_now
+from .scanners import (
+    gitleaks_plan,
+    limits,
+    semgrep_plan,
+    trivy_db_plan,
+    trivy_plan,
+)
+from .source import Source, SourceError, fetch_source
+
+__all__ = [
+    "Runner",
+    "Outcome",
+    "Step",
+    "STAGE_ORDER",
+    "junit_counts",
+    "junit_failing_ids",
+    "utc_now",
+]
 
 APP_PORT = 8000
 CONTAINER_LABEL = "dark-factory-judge"
+
+# The stage order the judge promises. Executed order is recorded in the report and
+# checked here, so "the holdout only runs after the scans pass" is a property of
+# the code rather than a comment.
+STAGE_ORDER = ("pull", "inspect", "source", "secrets", "code", "image", "holdout")
 
 # Polls the app over loopback from inside the app's own network namespace, and
 # exits 0 only when /health answered the same body the store's own gate waits for.
@@ -58,60 +87,6 @@ PROBE = (
     "print('not healthy after', sys.argv[1], 'seconds; last:', last)\n"
     "sys.exit(1)\n"
 )
-
-
-@dataclass
-class Step:
-    name: str
-    status: str
-    seconds: float
-    exit_code: int | None
-    log: str
-    detail: str = ""
-
-    def as_json(self) -> dict:
-        return {
-            "name": self.name,
-            "status": self.status,
-            "seconds": round(self.seconds, 2),
-            "exit_code": self.exit_code,
-            "log": self.log,
-            "detail": self.detail,
-        }
-
-
-@dataclass
-class Outcome:
-    conclusion: str
-    reason: str
-    image: str
-    image_digest: str = ""
-    container: str = ""
-    started_at: str = ""
-    finished_at: str = ""
-    counts: dict | None = None
-    failing_scenarios: list[str] = field(default_factory=list)
-    steps: list[Step] = field(default_factory=list)
-    limits: dict = field(default_factory=dict)
-
-    def as_json(self) -> dict:
-        return {
-            "conclusion": self.conclusion,
-            "reason": self.reason,
-            "image": self.image,
-            "image_digest": self.image_digest,
-            "container": self.container,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "counts": self.counts,
-            "failing_scenarios": self.failing_scenarios,
-            "steps": [step.as_json() for step in self.steps],
-            "limits": self.limits,
-        }
-
-
-def utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def junit_counts(xml_path: Path) -> dict | None:
@@ -157,10 +132,19 @@ def junit_failing_ids(xml_path: Path) -> list[str]:
     return ids
 
 
+class StageOrderError(RuntimeError):
+    """A stage tried to run out of the order this judge promises."""
+
+
 class Runner:
     def __init__(self, config: Config) -> None:
         self.config = config
         self._deadline = 0.0
+        self._executed: list[str] = []
+        self._delivery: Delivery | None = None
+        self._source: Source | None = None
+        self._raw_findings: list[Finding] = []
+        self._scans: dict[str, dict] = {}
 
     # -- commands --------------------------------------------------------------
 
@@ -188,6 +172,10 @@ class Runner:
             image,
         ]
 
+    def save_args(self, image: str, tar_path: Path) -> list[str]:
+        """The image as a tar, so trivy reads it without a socket to the daemon."""
+        return [self.config.runtime, "save", "--output", str(tar_path), image]
+
     def run_args(self, delivery: Delivery, name: str, admin_token: str) -> list[str]:
         """The app container: no network, read-only, capped, no capabilities."""
         return [
@@ -205,20 +193,7 @@ class Runner:
             "/tmp:rw,mode=1777,size=64m",
             "--tmpfs",
             "/data:rw,mode=1777,size=64m",
-            "--memory",
-            self.config.memory,
-            "--memory-swap",
-            self.config.memory,
-            "--cpus",
-            self.config.cpus,
-            "--pids-limit",
-            str(self.config.pids_limit),
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--user",
-            self.config.run_user,
+            *limits(self.config),
             "--env",
             "DATABASE_URL=sqlite:////data/store.db",
             "--env",
@@ -313,6 +288,18 @@ class Runner:
     def _remaining(self) -> float:
         return self._deadline - time.time()
 
+    def _enter(self, stage: str) -> None:
+        """Record a stage, and refuse to run one out of order."""
+        expected = (
+            STAGE_ORDER[len(self._executed)] if len(self._executed) < len(STAGE_ORDER) else None
+        )
+        if stage != expected:
+            raise StageOrderError(
+                f"stage {stage!r} cannot run here: the order is {', '.join(STAGE_ORDER)} "
+                f"and the next stage is {expected!r}"
+            )
+        self._executed.append(stage)
+
     def _exec(
         self,
         name: str,
@@ -320,12 +307,13 @@ class Runner:
         timeout: float,
         log_path: Path,
         stdin_data: str | None = None,
+        stage: str = "",
     ) -> Step:
         """Run one command, always writing its output to a log file it keeps."""
         budget = min(timeout, self._remaining())
         if budget <= 0:
             log_path.write_text("skipped: the judge ran out of its overall time budget\n", "utf-8")
-            return Step(name, "fail", 0.0, 124, log_path.name, "overall timeout reached")
+            return Step(name, "fail", 0.0, 124, log_path.name, "overall timeout reached", stage)
         started = time.time()
         try:
             completed = subprocess.run(
@@ -351,17 +339,66 @@ class Runner:
             code, detail = 127, f"cannot run {cmd[0]}"
         seconds = time.time() - started
         log_path.write_text(output, "utf-8")
-        return Step(name, "pass" if code == 0 else "fail", seconds, code, log_path.name, detail)
+        return Step(
+            name, "pass" if code == 0 else "fail", seconds, code, log_path.name, detail, stage
+        )
+
+    def _scan(
+        self, plan, out_dir: Path, logs: Path, stage: str
+    ) -> tuple[Step, list[Finding] | None]:
+        """Run one engine and read its report. A report we cannot read is a failure."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(out_dir, 0o777)
+        report_path = out_dir / plan.report_name
+        if report_path.exists():
+            report_path.unlink()
+
+        step = self._exec(
+            plan.name, plan.argv, plan.timeout, logs / f"{plan.name}.log", stage=stage
+        )
+        self._scans[plan.name] = {
+            "engine": plan.engine,
+            "image": _engine_image(plan),
+            "note": plan.note,
+            "report": f"scans/{out_dir.name}/{plan.report_name}",
+            "seconds": round(step.seconds, 2),
+        }
+        if step.status != "pass":
+            step.detail = f"{plan.engine} did not finish ({step.detail or step.exit_code})"
+            return step, None
+        try:
+            findings = plan.parse(report_path.read_text("utf-8"))
+        except (OSError, ScanError) as exc:
+            step.status = "fail"
+            step.detail = f"{plan.engine} wrote no usable report: {exc}"
+            return step, None
+        return step, findings
+
+    def _record(self, stage: str, findings: list[Finding]) -> None:
+        self._raw_findings.extend(findings)
+        blocking_findings = blocking(findings)
+        self._scans[stage]["findings"] = len(findings)
+        self._scans[stage]["blocking"] = len(blocking_findings)
 
     def run(self, delivery: Delivery, report_dir: Path) -> Outcome:
         started_at = utc_now()
         self._deadline = time.time() + self.config.timeout_seconds
+        self._delivery = delivery
+        self._executed = []
+        self._source = None
+        self._raw_findings = []
+        self._scans = {}
+
         report_dir.mkdir(parents=True, exist_ok=True)
         logs = report_dir / "logs"
         logs.mkdir(exist_ok=True)
         suite_out = report_dir / "suite"
         suite_out.mkdir(exist_ok=True)
         os.chmod(suite_out, 0o777)
+        scans_root = report_dir / "scans"
+        scans_root.mkdir(exist_ok=True)
+        image_dir = report_dir / "image"
+        image_dir.mkdir(exist_ok=True)
 
         admin_token = self.config.store_admin_token or os.urandom(16).hex()
         name = f"judge-{delivery.sha[:12]}"
@@ -372,27 +409,28 @@ class Runner:
             container=name,
             started_at=started_at,
             limits={
-                "network": "none (loopback only, shared with the suite container)",
-                "filesystem": "read-only rootfs, tmpfs /tmp and /data",
+                "network": "none for the app, the suite and every scanner "
+                "(the trivy database refresh is the one container with a route)",
+                "filesystem": "read-only rootfs, tmpfs /tmp; the commit is mounted read-only",
                 "memory": self.config.memory,
                 "cpus": self.config.cpus,
                 "pids": self.config.pids_limit,
                 "capabilities": "all dropped, no-new-privileges",
                 "user": self.config.run_user,
                 "wall_clock_seconds": self.config.timeout_seconds,
+                "scanner_wall_clock_seconds": self.config.scanner_timeout_seconds,
                 "runner_image": self.config.runner_image,
+                "scanners": {
+                    "secrets": self.config.gitleaks_image,
+                    "code": self.config.semgrep_image,
+                    "image": self.config.trivy_image,
+                },
             },
         )
 
-        tests_dir = self.config.holdout_dir / "tests"
-        if not tests_dir.is_dir():
-            outcome.reason = f"the private suite is missing at {tests_dir}"
-            outcome.steps.append(Step("holdout-present", "fail", 0.0, None, "", outcome.reason))
-            outcome.finished_at = utc_now()
-            return outcome
-
         try:
-            self._exec(name, self.remove_args(name), 60, logs / "00-preclean.log")
+            self._enter("pull")
+            self._exec(name, self.remove_args(name), 60, logs / "00-preclean.log", stage="pull")
 
             if self.config.registry_token:
                 login = self._exec(
@@ -401,6 +439,7 @@ class Runner:
                     timeout=60,
                     log_path=logs / "00-login.log",
                     stdin_data=self.config.registry_token + "\n",
+                    stage="pull",
                 )
                 outcome.steps.append(login)
                 if login.status != "pass":
@@ -414,28 +453,124 @@ class Runner:
                 cmd=self.pull_args(delivery.image),
                 timeout=self.config.pull_timeout_seconds,
                 log_path=logs / "01-pull.log",
+                stage="pull",
             )
             outcome.steps.append(pull)
             if pull.status != "pass":
                 outcome.reason = f"could not pull {delivery.image} ({pull.detail})"
                 return self._finish(outcome)
 
+            self._enter("inspect")
             inspect = self._exec(
                 name="inspect",
                 cmd=self.inspect_args(delivery.image),
                 timeout=60,
                 log_path=logs / "02-inspect.log",
+                stage="inspect",
             )
             outcome.steps.append(inspect)
             if inspect.status == "pass":
                 text = (logs / "02-inspect.log").read_text("utf-8").strip()
                 outcome.image_digest = text.split()[0] if text else ""
 
+            # -- the commit the scanners read ---------------------------------
+            self._enter("source")
+            source_step, source = self._fetch(delivery, report_dir / "src", logs)
+            outcome.steps.append(source_step)
+            if source is None:
+                outcome.reason = source_step.detail or "the commit could not be fetched"
+                return self._finish(outcome)
+            self._source = source
+            outcome.source = source.as_json()
+
+            # -- 2. secrets ---------------------------------------------------
+            self._enter("secrets")
+            plan = gitleaks_plan(self.config, source.directory, scans_root / "secrets")
+            step, found = self._scan(plan, scans_root / "secrets", logs, "secrets")
+            outcome.steps.append(step)
+            if found is None:
+                outcome.reason = f"the secrets scan could not run: {step.detail}"
+                return self._finish(outcome)
+            self._record("secrets", found)
+            if blocking(found):
+                step.status = "fail"
+                step.detail = f"{len(found)} secret finding(s)"
+                outcome.reason = (
+                    f"{len(found)} secret finding(s) in {delivery.sha}; "
+                    "the code scan, the image scan and the holdout did not run"
+                )
+                return self._finish(outcome)
+
+            # -- 3. code ------------------------------------------------------
+            self._enter("code")
+            rules_dir = self._rules_dir(logs)
+            if rules_dir is None:
+                outcome.steps.append(
+                    Step(
+                        "code",
+                        "fail",
+                        0.0,
+                        None,
+                        "",
+                        "the pinned semgrep rules are missing or do not match their lock file",
+                        "code",
+                    )
+                )
+                outcome.reason = (
+                    "the semgrep rules are missing or do not match their lock file; "
+                    "the image scan and the holdout did not run"
+                )
+                return self._finish(outcome)
+            plan = semgrep_plan(self.config, source.directory, rules_dir, scans_root / "code")
+            step, found = self._scan(plan, scans_root / "code", logs, "code")
+            outcome.steps.append(step)
+            if found is None:
+                outcome.reason = f"the code scan could not run: {step.detail}"
+                return self._finish(outcome)
+            self._record("code", found)
+            self._scans["code"]["rules"] = self._rules_lock_summary()
+            if blocking(found):
+                step.status = "fail"
+                step.detail = f"{len(blocking(found))} blocking finding(s)"
+                outcome.reason = (
+                    f"{len(blocking(found))} blocking code finding(s) in {delivery.sha}; "
+                    "the image scan and the holdout did not run"
+                )
+                return self._finish(outcome)
+
+            # -- 4. image -----------------------------------------------------
+            self._enter("image")
+            step, found = self._scan_image(delivery, image_dir, scans_root / "image", logs)
+            outcome.steps.append(step)
+            if found is None:
+                outcome.reason = f"the image scan could not run: {step.detail}"
+                return self._finish(outcome)
+            self._record("image", found)
+            if blocking(found):
+                step.status = "fail"
+                step.detail = f"{len(found)} fixable CRITICAL/HIGH finding(s)"
+                outcome.reason = (
+                    f"{len(found)} fixable CRITICAL/HIGH vulnerability finding(s) in "
+                    f"{delivery.image}; the holdout did not run"
+                )
+                return self._finish(outcome)
+
+            # -- 5. holdout: only here, and only because all three passed -----
+            self._enter("holdout")
+            tests_dir = self.config.holdout_dir / "tests"
+            if not tests_dir.is_dir():
+                outcome.reason = f"the private suite is missing at {tests_dir}"
+                outcome.steps.append(
+                    Step("holdout-present", "fail", 0.0, None, "", outcome.reason, "holdout")
+                )
+                return self._finish(outcome)
+
             run = self._exec(
                 name="run",
                 cmd=self.run_args(delivery, name, admin_token),
                 timeout=120,
                 log_path=logs / "03-run.log",
+                stage="holdout",
             )
             outcome.steps.append(run)
             if run.status != "pass":
@@ -447,11 +582,16 @@ class Runner:
                 cmd=self.probe_args(name),
                 timeout=self.config.health_timeout_seconds + 30,
                 log_path=logs / "04-health.log",
+                stage="holdout",
             )
             outcome.steps.append(probe)
             if probe.status != "pass":
                 app_logs = self._exec(
-                    name="logs", cmd=self.logs_args(name), timeout=60, log_path=logs / "04-app.log"
+                    name="logs",
+                    cmd=self.logs_args(name),
+                    timeout=60,
+                    log_path=logs / "04-app.log",
+                    stage="holdout",
                 )
                 app_logs.status = "pass" if app_logs.exit_code == 0 else app_logs.status
                 outcome.steps.append(app_logs)
@@ -463,6 +603,7 @@ class Runner:
                 cmd=self.suite_args(name, self.config.holdout_dir, suite_out, admin_token),
                 timeout=self.config.timeout_seconds,
                 log_path=logs / "05-suite.log",
+                stage="holdout",
             )
             outcome.steps.append(suite)
 
@@ -499,7 +640,179 @@ class Runner:
             return self._finish(outcome)
         finally:
             self._exec(name, self.remove_args(name), 60, logs / "99-teardown.log")
+            shutil.rmtree(image_dir, ignore_errors=True)
+
+    # -- the stages that need more than one command ---------------------------
+
+    def _fetch(self, delivery: Delivery, dest: Path, logs: Path) -> tuple[Step, Source | None]:
+        started = time.time()
+        token = ""
+        try:
+            from .checks import github_token
+
+            token = github_token(self.config)
+        except Exception:  # a public repo needs no token; a private one will say so
+            token = ""
+        try:
+            source = fetch_source(self.config, delivery, dest, token)
+        except SourceError as exc:
+            seconds = time.time() - started
+            (logs / "02-source.log").write_text(f"{exc}\n", "utf-8")
+            return (
+                Step(
+                    "source",
+                    "fail",
+                    seconds,
+                    None,
+                    "02-source.log",
+                    f"the commit could not be fetched: {exc}",
+                    "source",
+                ),
+                None,
+            )
+        seconds = time.time() - started
+        (logs / "02-source.log").write_text(
+            f"fetched {source.sha}: {source.files} files\n{source.diff_error}\n", "utf-8"
+        )
+        return (
+            Step("source", "pass", seconds, 0, "02-source.log", f"{source.files} files", "source"),
+            source,
+        )
+
+    def _rules_dir(self, logs: Path) -> Path | None:
+        """Copy the pinned rules out of the judge image and check them against the lock."""
+        from .rules import sync_rules
+
+        try:
+            return sync_rules(self.config, logs / "rules-sync.log")
+        except Exception as exc:
+            (logs / "rules-sync.log").write_text(f"{type(exc).__name__}: {exc}\n", "utf-8")
+            return None
+
+    def _rules_lock_summary(self) -> dict:
+        from .rules import lock_summary
+
+        return lock_summary(self.config)
+
+    def _scan_image(
+        self, delivery: Delivery, image_dir: Path, out_dir: Path, logs: Path
+    ) -> tuple[Step, list[Finding] | None]:
+        """Save the pulled image, make sure the vulnerability database is current, scan."""
+        tar_path = image_dir / "image.tar"
+        save = self._exec(
+            "image-save",
+            self.save_args(delivery.image, tar_path),
+            min(300, self.config.pull_timeout_seconds),
+            logs / "03-image-save.log",
+            stage="image",
+        )
+        if save.status != "pass":
+            save.detail = f"could not export the image for scanning ({save.detail})"
+            return save, None
+
+        db_error = self._ensure_trivy_db(logs)
+        if db_error:
+            return (
+                Step("image", "fail", save.seconds, None, "04-trivy-db.log", db_error, "image"),
+                None,
+            )
+
+        plan = trivy_plan(self.config, tar_path, self.config.trivy_cache_dir, out_dir)
+        step, found = self._scan(plan, out_dir, logs, "image")
+        self._scans["image"]["database"] = self._trivy_db_state()
+        tar_path.unlink(missing_ok=True)
+        return step, found
+
+    def _trivy_db_state(self) -> dict:
+        db_dir = Path(self.config.trivy_cache_dir) / "db"
+        newest = 0.0
+        for path in db_dir.glob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+        if not newest:
+            return {"present": False}
+        return {
+            "present": True,
+            "age_hours": round((time.time() - newest) / 3600, 1),
+            "refreshed_with": self.config.trivy_image,
+        }
+
+    def _ensure_trivy_db(self, logs: Path) -> str:
+        """Refresh the database when it is missing or older than the limit.
+
+        A refresh that fails is a failure: a judge that silently grades against a
+        database of unknown age is the same defect as a scan that never ran.
+        """
+        cache_dir = Path(self.config.trivy_cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cache_dir, 0o777)
+        state = self._trivy_db_state()
+        fresh_enough = (
+            state.get("present")
+            and state.get("age_hours", 999) <= self.config.trivy_db_max_age_hours
+        )
+        if fresh_enough:
+            return ""
+        step = self._exec(
+            "trivy-db",
+            trivy_db_plan(self.config, cache_dir),
+            self.config.scanner_timeout_seconds,
+            logs / "04-trivy-db.log",
+            stage="image",
+        )
+        self._scans.setdefault("image", {})
+        self._scans["image"]["database_refresh"] = step.as_json()
+        if step.status != "pass":
+            return (
+                "the vulnerability database could not be refreshed "
+                f"({step.detail}); refusing to scan against a database of unknown age"
+            )
+        return ""
+
+    # -- the end of every run -------------------------------------------------
 
     def _finish(self, outcome: Outcome) -> Outcome:
+        outcome.stage_order = list(self._executed)
+        deduped: Deduped = deduplicate(self._raw_findings)
+        outcome.findings = deduped.findings
+        outcome.merged_findings = deduped.merged
+        outcome.finding_counts = finding_counts(deduped.findings)
+        outcome.scans = dict(self._scans)
+
+        # Last, and read by nothing above it: the verdict is already decided.
+        try:
+            advisory = advisory_module.review(
+                self.config,
+                self._delivery
+                or Delivery(
+                    repo="",
+                    sha="",
+                    image=outcome.image,
+                    run_id="",
+                    run_url="",
+                    ref="",
+                    body_sha256="",
+                ),
+                outcome,
+                outcome.findings,
+                diff=self._source.diff if self._source else "",
+            )
+            outcome.advisory = advisory.as_json()
+        except Exception as exc:  # the advisory can never break a run
+            outcome.advisory = {
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+                "can_change_verdict": False,
+            }
         outcome.finished_at = utc_now()
         return outcome
+
+
+def _engine_image(plan) -> str:
+    """The image a scan plan runs, for the report. The argv ends with flags."""
+    for argument in plan.argv:
+        if "@sha256:" in argument or argument.startswith(("zricethezav/", "semgrep/", "aquasec/")):
+            return argument
+    return ""

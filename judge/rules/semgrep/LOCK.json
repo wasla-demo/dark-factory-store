@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "updated_at": "2026-12-16",
+  "semgrep_version": "1.189.0",
+  "semgrep_image": "semgrep/semgrep@sha256:53864f6c866bafe12fb1563940bae79512eef9fa910c5ffd560cb9465ca3a34e",
+  "upstream": "authored in this repository; no registry rules are fetched at run time",
+  "rules": [
+    {
+      "file": "python-dangerous-calls.yml",
+      "sha256": "d2c69d83045e7a31fa5a959703f52d2518db9737f3872e772e4ca2ee30e56957"
+    },
+    {
+      "file": "python-web.yml",
+      "sha256": "912c42e5d1a5e140a8040587b1f2079f92f14b962dc14106b385a080f2b7ef9a"
+    }
+  ]
+}

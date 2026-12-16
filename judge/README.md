@@ -14,8 +14,13 @@ pull request
          verify the signature        (unsigned or tampered: 401, nothing runs)
          same sha seen before?       (yes: return the stored result, run nothing)
          docker pull <image>         (by sha tag, never latest)
+         fetch the commit            (git, then checked against the sha)
+         gitleaks                    (secrets in the commit)              any
+         semgrep                     (code patterns, rules pinned here)   finding:
+         trivy                       (fixable CRITICAL/HIGH in the image) fail, stop
          docker run                  (no network, read-only, capped, then killed)
          run the private suite       (a second container, same netns, suite mounted ro)
+         advisory LLM review         (optional, no key: does not run, cannot change the verdict)
          write report.json + summary.md, keep them
          POST a check run            (external-judge: success or failure)
 ```
@@ -134,7 +139,101 @@ signature).
 
 ---
 
-## 3. What a run looks like
+## 3. The security stages
+
+The judge is not only an acceptance runner. Before the holdout is allowed to
+start, three scanners have to come back clean, in this order. The order is in the
+code, not only in this file: `STAGE_ORDER` in `service/runner.py`, enforced by
+`Runner._enter`, which refuses to run a stage out of sequence. A test asserts the
+order the commands actually ran in.
+
+| # | stage | engine | reads | stops the run when |
+| --- | --- | --- | --- | --- |
+| 1 | `pull` | docker | `ghcr.io/<repo>:<sha>` | the image will not pull, or a registry login fails |
+| 2 | `source` | git | the commit, fetched then verified against the sha | the commit cannot be fetched, or the checkout is not that sha |
+| 3 | `secrets` | gitleaks | the commit, mounted read-only | any finding at all |
+| 4 | `code` | semgrep | the same commit, plus the rules pinned in this repo | any ERROR or WARNING finding |
+| 5 | `image` | trivy | the pulled image, exported to a tar | any CRITICAL or HIGH with a fix available |
+| 6 | `holdout` | pytest | the private suite, against the running app | anything other than a full pass |
+| 7 | advisory | an LLM, optional | the diff and the findings | nothing: it cannot change the verdict |
+
+**Why this order.** Each stage is cheaper and more decisive than the one after it.
+A leaked key or an `eval()` on a request body is a stop sign whether or not the
+app boots; the image scan needs the image but not a running process; only the
+holdout has to boot the app, drive it over HTTP and wait. Running it last means a
+red security stage never spends nine minutes on a suite whose verdict cannot
+change the answer.
+
+**The containers.** Every engine runs the way the app and the suite run:
+
+| engine | network | filesystem | user | limits |
+| --- | --- | --- | --- | --- |
+| gitleaks | `--network none` | read-only root, the commit mounted `:ro` | `JUDGE_RUN_USER` (1000:1000) | memory, cpus, pids, `cap-drop ALL`, `no-new-privileges`, wall clock |
+| semgrep | `--network none` | read-only root, commit `:ro`, rules `:ro` | same | same |
+| trivy | `--network none` for the scan | read-only root, image tar `:ro`, database cache | same | same |
+| trivy database refresh | the default network, once per `JUDGE_TRIVY_DB_MAX_AGE_HOURS` | cache mounted read-write | same | same |
+
+The one container with a route off the box is the database refresh, and it never
+sees the image or the commit: it fetches a vulnerability database and exits. The
+container that reads the untrusted image is offline.
+
+**Pinned engines.** Each engine is pinned by digest, never by tag, in
+`judge/.env` (`JUDGE_GITLEAKS_IMAGE`, `JUDGE_SEMGREP_IMAGE`, `JUDGE_TRIVY_IMAGE`).
+A tag can be moved under you; a digest cannot.
+
+**Pinned rules.** semgrep rules are not fetched from the registry at run time.
+They live in `judge/rules/semgrep/`, travel in the judge image, and are described
+by `judge/rules/semgrep/LOCK.json`: one sha256 per rule file, plus the semgrep
+image they were proven against. Before every scan the judge verifies the rules
+against that lock, refuses a directory holding a rule the lock does not name,
+refuses a `JUDGE_SEMGREP_IMAGE` that differs from the locked one, then copies the
+verified rules to `JUDGE_RULES_DIR` so the container can mount them from a host
+path. Any of those failing is a failed stage, not a scan with fewer rules.
+
+To change the rules:
+
+```bash
+# edit or add judge/rules/semgrep/*.yml, then:
+./judge/scripts/update-semgrep-rules.sh
+# it re-locks the hashes, prints what changed, and validates the rules against the
+# pinned image when docker is available. Commit the rules and LOCK.json together.
+```
+
+To move to a newer semgrep, the same script takes the digest
+(`--semgrep-image semgrep/semgrep@sha256:...`), and the script header lists the
+steps, including setting `JUDGE_SEMGREP_IMAGE` to match.
+
+**Findings have stable ids.** Every finding carries an id derived from the rule,
+the file, and a hash of the matched context, and never from a line number. Move
+the same bad line fifty lines down and the id is unchanged, so the report says
+"known" instead of "new": the judge remembers every finding it has ever seen for
+the repo in sqlite, with the commit that first carried it. Two engines reporting
+the same rule at the same place are one finding, kept by a fixed precedence
+(gitleaks, then semgrep, then trivy), with the other engine named in
+`also_reported_by`. In practice gitleaks stops the run first, so a cross-engine
+duplicate needs a non-blocking finding from an earlier engine; the mechanism is
+enforced and unit-tested either way.
+
+**Fail closed, specifically.** Every one of these is a failed stage, never a
+skipped one: the commit cannot be fetched; the rules are missing or do not match
+the lock; a scan container will not start; a scanner exits non-zero; its report
+file is missing, empty, not JSON, or not the shape the parser expects; the
+vulnerability database cannot be refreshed; the wall clock runs out. There is no
+code path in `service/runner.py` that turns "could not check" into "passed" - the
+tests in `judge/tests/test_security_stages.py` assert exactly that, one runtime
+failure mode at a time.
+
+**The advisory layer.** Last, optional, and unable to change anything. It runs
+only when `JUDGE_ADVISOR_API_KEY` (or `ANTHROPIC_API_KEY`) is set and
+`JUDGE_ADVISOR_MODEL` names a model; with no key it does not run at all. It reads
+the diff and the findings and writes notes with a confidence score into the
+report. No key, a refused request, a timeout, or a reply that is not the JSON it
+asked for are all recorded as `failed` and change nothing: the verdict was already
+decided. When a secret was found, the diff is withheld from the model entirely,
+because the diff is where that secret is. Its text never reaches the check run on
+GitHub: it is untrusted model output and it stays on your disk.
+
+## 4. What a run looks like
 
 ```
 $ curl -s -X POST localhost:8080/webhook \
@@ -174,7 +273,7 @@ curl -s localhost:8080/runs/<sha>/report   | jq        # the whole report
 
 ---
 
-## 4. Judge one commit again
+## 5. Judge one commit again
 
 Deliberately not automatic. A commit is judged once, and a GitHub retry gets the
 stored answer instead of a second run. To force a re-run:
@@ -195,7 +294,7 @@ hand). Deleting the row is the only way to make the same sha run twice.
 
 ---
 
-## 5. Require the check on main
+## 6. Require the check on main
 
 `scripts/protect-main.sh` now requires `external-judge` instead of the old
 `gates` check. Run it once after the judge has posted at least one check, or
@@ -207,7 +306,7 @@ GitHub will not accept the name:
 
 ---
 
-## 6. Keep the private suite current
+## 7. Keep the private suite current
 
 The judge runs whatever is checked out at `JUDGE_HOLDOUT_DIR`. A stale suite
 judges the wrong specification, so refresh it on a timer:
@@ -241,7 +340,7 @@ Or one cron line: `*/15 * * * * JUDGE_HOLDOUT_DIR=/srv/holdout /opt/dark-factory
 
 ---
 
-## 7. The limits the app runs under
+## 8. The limits the app runs under
 
 | limit | value | why |
 | --- | --- | --- |
@@ -254,6 +353,9 @@ Or one cron line: `*/15 * * * * JUDGE_HOLDOUT_DIR=/srv/holdout /opt/dark-factory
 | user | `1000:1000` | not root inside the container |
 | wall clock | `JUDGE_TIMEOUT_SECONDS` (900) | the container is killed and removed on the way out |
 
+The three scanners get the same flags (see `service/scanners.py`), with their own
+wall clock: `JUDGE_SCANNER_TIMEOUT_SECONDS` (600) each.
+
 All of these are in `judge/.env` except the network mode, which is fixed in
 `service/runner.py` on purpose.
 
@@ -264,12 +366,16 @@ anything.
 
 ---
 
-## 8. When it goes wrong
+## 9. When it goes wrong
 
 | symptom | where to look |
 | --- | --- |
 | check never appears | `docker compose logs judge`. With the App route, a `mint-installation-token: ...` line means the App values are wrong: the key path is not readable in the container, the App ID or installation ID is off, or the key was deleted. `403 ... You must authenticate via a GitHub App` is expected only on the PAT fallback; the judge then posts a commit status, which shows on the commit as `external-judge`. If neither appears, the token cannot write to the repo at all. A missing verdict blocks the pull request, which is the safe direction. |
 | `could not pull` | the package is private: set `JUDGE_REGISTRY_TOKEN`. Or the workflow never pushed: look at the `judge-dispatch` run. |
+| `the commit could not be fetched` | `JUDGE_SOURCE_REMOTE_TEMPLATE`, or a private repo without a token that can read contents. The judge refuses to scan a checkout that is not the sha in the delivery. |
+| `the semgrep rules are missing or do not match their lock` | someone edited `judge/rules/semgrep/` without re-running `judge/scripts/update-semgrep-rules.sh`, or `JUDGE_SEMGREP_IMAGE` was changed alone. |
+| `the vulnerability database could not be refreshed` | the refresh container could not reach the database: check `logs/04-trivy-db.log`. The judge fails rather than scanning against a database of unknown age. |
+| a scanner wrote no usable report | `logs/secrets.log`, `logs/code.log`, `logs/image.log`. An engine that cannot do its job is a failure here, by design. |
 | `never answered /health` | `logs/04-app.log` has the app's own output; the container log is kept as `logs/04-app.log` and the probe's as `logs/04-health.log` |
 | `the private suite is missing` | `JUDGE_HOLDOUT_DIR` is wrong or the checkout is empty. The judge fails rather than skipping. |
 | every run says `duplicate` | that sha was already judged; see step 4 |
@@ -277,7 +383,7 @@ anything.
 
 ---
 
-## 9. What this does not protect you from
+## 10. What this does not protect you from
 
 Being straight about it, because the rest of this file is confident:
 
@@ -300,3 +406,12 @@ Being straight about it, because the rest of this file is confident:
   for, and it is unsolved for a solo account.
 - **The suite is still only as good as its scenarios.** The judge runs your
   specification; it does not write one.
+- **The scanners are only as good as their rules and their database.** gitleaks
+  finds what its patterns describe, semgrep finds what the rules in this repo
+  describe, trivy finds what the database knew when it was last refreshed. A
+  clean verdict means "none of the three had anything to say about this commit",
+  not "this commit is safe".
+- **The advisory layer reads attacker-controlled text.** It is given the diff of
+  the pull request, which the author wrote, so it can be told anything by that
+  diff. That is why it runs after the verdict, cannot change it, and its output
+  never leaves the judge host.

@@ -1,0 +1,72 @@
+# Rules for the web edge of a service: the switches that turn off the protection
+# everyone assumes is on. Pinned here for the same reason as the file beside this
+# one; see judge/scripts/update-semgrep-rules.sh.
+rules:
+  - id: wasla.web.tls-verify-disabled
+    languages: [python]
+    severity: ERROR
+    message: >-
+      verify=False turns off certificate checking, so the connection authenticates
+      nothing. If a self-signed certificate is the problem, trust that certificate
+      explicitly instead of trusting every one.
+    metadata:
+      category: security
+      confidence: HIGH
+    pattern-either:
+      - pattern: $SESSION.get(..., verify=False, ...)
+      - pattern: $SESSION.post(..., verify=False, ...)
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+
+  - id: wasla.web.unverified-ssl-context
+    languages: [python]
+    severity: ERROR
+    message: >-
+      An SSL context with verification disabled accepts any certificate. Load the
+      CA you mean to trust with load_verify_locations instead.
+    metadata:
+      category: security
+      confidence: HIGH
+    pattern-either:
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: $CTX.check_hostname = False
+      - pattern: $CTX.verify_mode = ssl.CERT_NONE
+
+  - id: wasla.web.cors-wildcard
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A wildcard CORS origin lets any site call this API with the browser's
+      credentials. Name the origins that should be allowed.
+    metadata:
+      category: security
+      confidence: HIGH
+    pattern-either:
+      - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ...)
+      - pattern: CORSMiddleware(..., allow_origins=["*"], ...)
+
+  - id: wasla.web.debug-server
+    languages: [python]
+    severity: WARNING
+    message: >-
+      debug=True on a web server returns tracebacks and, on Flask, a console that
+      runs code. Keep it out of anything that serves real traffic.
+    metadata:
+      category: security
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: $APP.run(..., debug=True, ...)
+      - pattern: uvicorn.run(..., reload=True, ...)
+
+  - id: wasla.web.weak-password-hash
+    languages: [python]
+    severity: WARNING
+    message: >-
+      MD5 and SHA-1 are fast by design, which is exactly wrong for a password.
+      Use a password hash: argon2, bcrypt, scrypt or pbkdf2 with a real cost.
+    metadata:
+      category: security
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)

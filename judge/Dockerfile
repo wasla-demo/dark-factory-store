@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends ca-certificates curl git \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
       | tar -xz --strip-components=1 -C /usr/local/bin docker/docker \
@@ -22,6 +22,12 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY service ./service
+
+# The pinned semgrep rules travel with the judge. A pull request cannot change
+# them (the workflow refuses a pull request that touches judge/ without the
+# label), and the judge verifies them against judge/rules/semgrep/LOCK.json before
+# every scan, so a rule that was not reviewed cannot reach a verdict.
+COPY rules ./rules
 
 # Mints the installation token the check run needs. JUDGE_GITHUB_TOKEN_COMMAND
 # points at it; it is standard-library Python, so nothing is installed for it.

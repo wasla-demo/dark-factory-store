@@ -15,9 +15,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .findings import Finding
 from .payload import Delivery
 
 SCHEMA = """
@@ -35,6 +36,22 @@ CREATE TABLE IF NOT EXISTS runs (
     failing_scenarios TEXT,                   -- JSON list of ids
     check_posted      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, sha)
+);
+
+-- One row per finding this repo has ever produced, keyed by the finding's own
+-- stable id. This is what lets a report say "known since <sha>" instead of
+-- "new" when the same bad line has only moved.
+CREATE TABLE IF NOT EXISTS findings (
+    repo           TEXT NOT NULL,
+    finding_id     TEXT NOT NULL,
+    engine         TEXT NOT NULL,
+    rule           TEXT NOT NULL,
+    path           TEXT NOT NULL,
+    first_seen_sha TEXT NOT NULL,
+    first_seen_at  TEXT NOT NULL,
+    last_seen_sha  TEXT NOT NULL,
+    last_seen_at   TEXT NOT NULL,
+    PRIMARY KEY (repo, finding_id)
 );
 """
 
@@ -189,6 +206,61 @@ class RunStore:
             cursor = self._conn.execute("DELETE FROM runs WHERE repo = ? AND sha = ?", (repo, sha))
             self._conn.commit()
             return cursor.rowcount > 0
+
+    # -- findings --------------------------------------------------------------
+
+    def record_findings(
+        self, repo: str, sha: str, now: str, findings: list[Finding]
+    ) -> list[Finding]:
+        """Remember every finding, and say which ones this commit introduced.
+
+        A finding's id does not contain a line number, so the same problem on a
+        later commit is the same row: `new` is False and `first_seen_sha` names
+        the commit that brought it in. That is the whole point of the id.
+        """
+        remembered: list[Finding] = []
+        with self._lock:
+            for finding in findings:
+                row = self._conn.execute(
+                    "SELECT first_seen_sha FROM findings WHERE repo = ? AND finding_id = ?",
+                    (repo, finding.id),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO findings (repo, finding_id, engine, rule, path, "
+                        "first_seen_sha, first_seen_at, last_seen_sha, last_seen_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            repo,
+                            finding.id,
+                            finding.engine,
+                            finding.rule,
+                            finding.path,
+                            sha,
+                            now,
+                            sha,
+                            now,
+                        ),
+                    )
+                    remembered.append(replace(finding, first_seen_sha=sha, new=True))
+                else:
+                    self._conn.execute(
+                        "UPDATE findings SET last_seen_sha = ?, last_seen_at = ? "
+                        "WHERE repo = ? AND finding_id = ?",
+                        (sha, now, repo, finding.id),
+                    )
+                    remembered.append(
+                        replace(finding, first_seen_sha=row["first_seen_sha"], new=False)
+                    )
+            self._conn.commit()
+        return remembered
+
+    def known_findings(self, repo: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM findings WHERE repo = ?", (repo,)
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     def close(self) -> None:
         with self._lock:
