@@ -1,0 +1,171 @@
+name: deploy-and-probe
+
+# The only workflow in this repository that touches a running system, and the only
+# way in is a gate that already passed: workflow_run fires on a completed run of
+# gates or security-gate, and the job refuses anything that is not a success on
+# main. A failing pull request therefore never reaches a deployment.
+on:
+  workflow_run:
+    workflows: [gates, security-gate]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+env:
+  COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+  COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
+  GATED_SHA: ${{ github.event.workflow_run.head_sha }}
+  # The probe's time bounds, stated here so a change to them is a visible change.
+  HEALTH_TIMEOUT_SECONDS: 10
+  LEAK_TIMEOUT_SECONDS: 5
+
+jobs:
+  deploy:
+    name: deploy (coolify)
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check the target is configured
+        run: |
+          set -euo pipefail
+          for name in COOLIFY_URL COOLIFY_APP_UUID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is not set on this repository"
+              exit 1
+            fi
+          done
+          if [ -z "${COOLIFY_TOKEN:-}" ]; then
+            echo "::error::COOLIFY_TOKEN is not set on this repository"
+            exit 1
+          fi
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+
+      - name: Ask Coolify to deploy the gated commit
+        id: trigger
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The token travels in a header and never in the URL, so it cannot end up
+          # in a log line, a proxy log or a redirect target.
+          response="$(curl -sS -X POST \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Accept: application/json" \
+            --max-time 60 \
+            "$COOLIFY_URL/api/v1/deploy?uuid=$COOLIFY_APP_UUID&force=false")"
+          uuid="$(printf '%s' "$response" | jq -r '.deployments[0].deployment_uuid // empty')"
+          if [ -z "$uuid" ]; then
+            echo "::error::Coolify did not return a deployment uuid"
+            printf '%s\n' "$response" | jq -c '.' || printf '%s\n' "$response"
+            exit 1
+          fi
+          echo "deployment uuid: $uuid"
+          echo "deployment_uuid=$uuid" >> "$GITHUB_OUTPUT"
+
+      - name: Poll the deployment until it finishes
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          DEPLOYMENT_UUID: ${{ steps.trigger.outputs.deployment_uuid }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 1200))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            body="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
+              -H "Accept: application/json" --max-time 60 \
+              "$COOLIFY_URL/api/v1/deployments/$DEPLOYMENT_UUID")"
+            status="$(printf '%s' "$body" | jq -r '.status // "unknown"')"
+            echo "status: $status"
+            case "$status" in
+              finished) exit 0 ;;
+              failed|cancelled)
+                echo "::error::deployment ended as $status"
+                printf '%s' "$body" | jq -r '.logs // empty' | tail -40
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          echo "::error::deployment did not finish within twenty minutes"
+          exit 1
+
+  probe:
+    name: probe (live app)
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read /health, check the commit, and check the leak paths
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          app="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Accept: application/json" --max-time 60 \
+            "$COOLIFY_URL/api/v1/applications/$COOLIFY_APP_UUID")"
+          base="$(printf '%s' "$app" | jq -r '.fqdn // empty')"
+          if [ -z "$base" ]; then
+            echo "::error::Coolify did not report an fqdn for this application"
+            printf '%s\n' "$app" | jq -c '.' || printf '%s\n' "$app"
+            exit 1
+          fi
+          base="${base%/}"
+          case "$base" in
+            http://*|https://*) ;;
+            *) base="https://$base" ;;
+          esac
+          echo "probing $base"
+
+          # The app may still be starting when the deployment reports finished, so
+          # the health check is retried; the time bound applies to the call that
+          # answers, not to the waiting.
+          code=""
+          for attempt in 1 2 3 4 5 6; do
+            started=$(date +%s%N)
+            code="$(curl -sS -o /tmp/health.json -w '%{http_code}' \
+              --max-time "$HEALTH_TIMEOUT_SECONDS" "$base/health" || true)"
+            elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
+            echo "attempt $attempt: GET /health -> $code in ${elapsed_ms}ms"
+            [ "$code" = "200" ] && break
+            sleep 10
+          done
+          if [ "$code" != "200" ]; then
+            echo "::error::/health never returned 200 (last: $code)"
+            exit 1
+          fi
+          if [ "$elapsed_ms" -gt $((HEALTH_TIMEOUT_SECONDS * 1000)) ]; then
+            echo "::error::/health took ${elapsed_ms}ms, over the ${HEALTH_TIMEOUT_SECONDS}s bound"
+            exit 1
+          fi
+
+          commit="$(jq -r '.commit // empty' /tmp/health.json)"
+          echo "commit field: $commit"
+          echo "gated commit: $GATED_SHA"
+          if [ "$commit" != "$GATED_SHA" ]; then
+            echo "::error::the live app reports commit '$commit' but the gated commit is '$GATED_SHA'"
+            exit 1
+          fi
+
+          leaked=0
+          for path in /.env /.git/config /.git/HEAD /backup.sql; do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' \
+              --max-time "$LEAK_TIMEOUT_SECONDS" "$base$path" || true)"
+            echo "GET $path -> $status"
+            if [ "$status" = "200" ]; then
+              echo "::error::$path is served by the live app"
+              leaked=1
+            fi
+          done
+          if [ "$leaked" -ne 0 ]; then
+            exit 1
+          fi
+          echo "probe passed: commit matches, inside the time bound, no leak path served"
