@@ -3,6 +3,7 @@
 
     python .gates/policy.py --gitleaks gitleaks.json --semgrep semgrep.json \
         --trivy trivy.json --trivy-image trivy-image.json \
+        --zizmor zizmor.json --actionlint actionlint.json \
         --json-report policy.json --summary summary.md
 
 Three outcomes, one per finding and one for the run:
@@ -22,6 +23,12 @@ Two rules are hard-coded here and no file can reach them:
 Everything else is decided by .gates/security-policy.json, which lives in the
 gate, so changing a threshold is a change to the gate and needs the label like
 any other.
+
+Two of the scanners read the workflow files themselves: zizmor audits what a
+workflow grants and which actions it trusts, actionlint checks that the workflow
+is a valid one at all. They are not a second opinion: their findings enter this
+list, take a fingerprint, and are blocked, warned or suppressed by the same
+thresholds as everything else.
 
 Suppressions live in .gates/suppressions.json. An entry names one fingerprint, a
 reason from the fixed list in the policy file, and an expiry date no more than
@@ -70,6 +77,11 @@ CATEGORIES: list[tuple[str, str, bool]] = [
     ("DS-0002", "container.root-user", True),
     ("run-shell-injection", "ci.shell-injection", False),
     ("github-actions-mutable-action-tag", "ci.unpinned-action", False),
+    # zizmor sees the same two problems from the workflow side. Sharing the
+    # category means a problem both tools report collapses into one row when they
+    # point at the same text, and stays two rows when they do not.
+    ("zizmor/template-injection", "ci.shell-injection", False),
+    ("zizmor/unpinned-uses", "ci.unpinned-action", False),
     ("use-defused-xml", "python.unsafe-xml", False),
     ("dynamic-urllib-use", "python.dynamic-url", False),
 ]
@@ -145,19 +157,25 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
     block_at = str(verdict.get("block_at_or_above", "")).lower()
     warn_at = str(verdict.get("warn_at_or_above", "")).lower()
     if block_at not in SEVERITY_ORDER or warn_at not in SEVERITY_ORDER:
-        raise PolicyError(f"{path.name} needs verdict.block_at_or_above and warn_at_or_above")
+        raise PolicyError(
+            f"{path.name} needs verdict.block_at_or_above and warn_at_or_above"
+        )
     if SEVERITY_ORDER.index(warn_at) > SEVERITY_ORDER.index(block_at):
         raise PolicyError(f"{path.name}: warn_at_or_above is above block_at_or_above")
     os_cap = str(verdict.get("os_packages_at_most", "block")).lower()
     if os_cap not in ("block", "warn"):
-        raise PolicyError(f"{path.name}: verdict.os_packages_at_most must be block or warn")
+        raise PolicyError(
+            f"{path.name}: verdict.os_packages_at_most must be block or warn"
+        )
     suppressions = raw.get("suppressions") or {}
     reasons = suppressions.get("reasons")
     max_days = suppressions.get("max_days")
     if not isinstance(reasons, list) or not reasons:
         raise PolicyError(f"{path.name} needs a non-empty suppressions.reasons list")
     if not isinstance(max_days, int) or max_days <= 0:
-        raise PolicyError(f"{path.name} needs suppressions.max_days as a positive integer")
+        raise PolicyError(
+            f"{path.name} needs suppressions.max_days as a positive integer"
+        )
     return {
         "block_at": block_at,
         "warn_at": warn_at,
@@ -194,7 +212,9 @@ def load_suppressions(policy: dict, path: Path = SUPPRESSIONS_PATH) -> dict[str,
         try:
             expires = date.fromisoformat(str(entry["expires"]))
         except ValueError as exc:
-            raise PolicyError(f"suppression {index} has an expiry that is not a date") from exc
+            raise PolicyError(
+                f"suppression {index} has an expiry that is not a date"
+            ) from exc
         if expires > ceiling:
             raise PolicyError(
                 f"suppression {index} expires after the {policy['max_days']}-day ceiling"
@@ -238,7 +258,9 @@ def normalise_semgrep(path: Path) -> list[dict]:
     for row in raw.get("results") or []:
         extra = row.get("extra") or {}
         severity = str(extra.get("severity") or "WARNING").lower()
-        severity = {"error": "high", "warning": "medium", "info": "info"}.get(severity, "medium")
+        severity = {"error": "high", "warning": "medium", "info": "info"}.get(
+            severity, "medium"
+        )
         start = int(((row.get("start") or {}).get("line")) or 0)
         end = int(((row.get("end") or {}).get("line")) or 0)
         path = str(row.get("path") or "")
@@ -314,6 +336,125 @@ def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
     return findings
 
 
+# zizmor grades its own findings, so its severity is read from the report rather
+# than invented here. Its confidence is a separate axis and is not folded in.
+ZIZMOR_SEVERITY = {
+    "informational": "info",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
+
+# actionlint grades nothing: every error is an error. This is the gate's reading
+# of what each kind of error is worth. A workflow that does not parse, an
+# expression that cannot be evaluated, or a credential rule that is broken is a
+# block, because the workflow is not doing what it says. Everything else is a
+# warn, so it is visible on the pull request without stopping the merge.
+ACTIONLINT_SEVERITY = {
+    "syntax-check": "high",
+    "expression": "high",
+    "credentials": "high",
+    "action": "medium",
+    "workflow-call": "medium",
+    "job-needs": "medium",
+    "matrix": "medium",
+    "events": "medium",
+    "env-var": "medium",
+    "id": "medium",
+    "glob": "medium",
+    "runner-label": "medium",
+    "shellcheck": "low",
+    "pyflakes": "low",
+    "deprecated-commands": "low",
+}
+
+
+def zizmor_location(row: dict) -> dict:
+    """The primary location of a zizmor finding, or its first one.
+
+    One finding carries several locations: the primary one is where the problem
+    is, the others are the surrounding feature it was found in.
+    """
+    locations = [loc for loc in row.get("locations") or [] if isinstance(loc, dict)]
+    for location in locations:
+        symbolic = location.get("symbolic") or {}
+        if str(symbolic.get("kind") or "") == "Primary":
+            return location
+    return locations[0] if locations else {}
+
+
+def normalise_zizmor(path: Path) -> list[dict]:
+    """zizmor --format=json: a flat array of workflow audit findings.
+
+    This format counts lines from 0 (`row`), unlike every other scanner here, so
+    the line is turned into a 1-based one before it reaches a fingerprint or an
+    annotation. An ignored finding is one the workflow or the repository already
+    told zizmor to skip, so it is not a finding for this layer either.
+    """
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    findings = []
+    for row in rows if isinstance(rows, list) else []:
+        if row.get("ignored"):
+            continue
+        determinations = row.get("determinations") or {}
+        if isinstance(determinations, list):
+            determinations = determinations[0] if determinations else {}
+        severity = str(determinations.get("severity") or "medium").lower()
+        location = zizmor_location(row)
+        symbolic = location.get("symbolic") or {}
+        local = (symbolic.get("key") or {}).get("Local") or {}
+        path_text = str(local.get("verbatim_path") or "").removeprefix("./")
+        concrete = location.get("concrete") or {}
+        start = (concrete.get("location") or {}).get("start_point") or {}
+        line = int(start.get("row") or 0) + 1 if path_text else 0
+        feature = str(concrete.get("feature") or "")
+        ident = str(row.get("ident") or "unknown")
+        findings.append(
+            {
+                "tool": "zizmor",
+                "rule": f"zizmor/{ident}",
+                "path": path_text,
+                "line": line,
+                "severity": ZIZMOR_SEVERITY.get(severity, "medium"),
+                "message": str(row.get("desc") or ident).splitlines()[0][:200],
+                "anchor": text_anchor(feature) or source_anchor(path_text, line, line),
+                "verified": False,
+                "fixable": False,
+            }
+        )
+    return findings
+
+
+def normalise_actionlint(path: Path) -> list[dict]:
+    """actionlint -format '{{json .}}': the workflow files parsed and checked.
+
+    actionlint reports no severity, so the table above decides what each kind of
+    error is worth. The anchor is the source line the error points at, read from
+    the tree, so moving the workflow around does not change the fingerprint.
+    """
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    findings = []
+    for row in rows if isinstance(rows, list) else []:
+        kind = str(row.get("kind") or "unknown")
+        path_text = str(row.get("filepath") or "")
+        line = int(row.get("line") or 0)
+        findings.append(
+            {
+                "tool": "actionlint",
+                "rule": f"actionlint/{kind}",
+                "path": path_text,
+                "line": line,
+                "severity": ACTIONLINT_SEVERITY.get(kind, "medium"),
+                "message": str(row.get("message") or "").splitlines()[0][:200],
+                "anchor": source_anchor(path_text, line, line)
+                or text_anchor(str(row.get("snippet") or "")),
+                "verified": False,
+                "fixable": False,
+            }
+        )
+    return findings
+
+
 def occurrences(findings: list[dict]) -> dict[int, int]:
     """How many earlier findings in the same file share this one's anchor.
 
@@ -324,7 +465,9 @@ def occurrences(findings: list[dict]) -> dict[int, int]:
     """
     seen: dict[tuple[str, str, str], int] = {}
     counters: dict[int, int] = {}
-    order = sorted(range(len(findings)), key=lambda i: (findings[i]["path"], findings[i]["line"]))
+    order = sorted(
+        range(len(findings)), key=lambda i: (findings[i]["path"], findings[i]["line"])
+    )
     for index in order:
         finding = findings[index]
         category, file_level = classify(finding["rule"])
@@ -362,7 +505,9 @@ def decide(
         suppression = suppressions.get(finding["fingerprint"])
         if suppression and suppression["expires"] >= today:
             finding["verdict"] = "suppressed"
-            finding["why"] = f"suppressed until {suppression['expires']} ({suppression['reason']})"
+            finding["why"] = (
+                f"suppressed until {suppression['expires']} ({suppression['reason']})"
+            )
             continue
         if suppression:
             finding["why"] = f"suppression expired on {suppression['expires']}"
@@ -374,17 +519,25 @@ def decide(
         )
         if rank >= SEVERITY_ORDER.index(policy["block_at"]):
             finding["verdict"] = "block"
-            finding["why"] = finding["why"] or f"severity {finding['severity']} at or above block"
+            finding["why"] = (
+                finding["why"] or f"severity {finding['severity']} at or above block"
+            )
         elif rank >= SEVERITY_ORDER.index(policy["warn_at"]):
             finding["verdict"] = "warn"
-            finding["why"] = finding["why"] or f"severity {finding['severity']} at or above warn"
+            finding["why"] = (
+                finding["why"] or f"severity {finding['severity']} at or above warn"
+            )
 
         # An OS package comes from the base image. Nobody can fix it from this
         # repository, so blocking a pull request on it only teaches people to
         # route around the gate. The policy caps it, and the hard rules above
         # still win: a CRITICAL with a published fix is a block whatever this says.
         cap = policy.get("os_packages_at_most", "block")
-        if finding.get("class") == "os-pkgs" and cap != "block" and finding["verdict"] == "block":
+        if (
+            finding.get("class") == "os-pkgs"
+            and cap != "block"
+            and finding["verdict"] == "block"
+        ):
             finding["verdict"] = cap
             finding["why"] = (
                 f"{finding['why']}; capped at {cap} because it is an OS package, "
@@ -407,12 +560,15 @@ def collapse(findings: list[dict]) -> list[dict]:
         if order[finding["verdict"]] < order[current["verdict"]]:
             kept_tools = current["tools"]
             merged[key] = dict(finding, tools=kept_tools)
-        elif SEVERITY_ORDER.index(finding["severity"]) > SEVERITY_ORDER.index(current["severity"]):
+        elif SEVERITY_ORDER.index(finding["severity"]) > SEVERITY_ORDER.index(
+            current["severity"]
+        ):
             current["severity"] = finding["severity"]
     for row in merged.values():
         row["tools"] = sorted(set(row["tools"]))
     return sorted(
-        merged.values(), key=lambda row: (order[row["verdict"]], row["path"], row["line"])
+        merged.values(),
+        key=lambda row: (order[row["verdict"]], row["path"], row["line"]),
     )
 
 
@@ -439,7 +595,8 @@ def render(rows: list[dict], policy: dict) -> str:
         "## security gate",
         "",
         f"**{counts['block']} block, {counts['warn']} warn, {counts['suppressed']} suppressed, "
-        f"{counts['pass']} pass.** Verdict: " + ("**BLOCK**" if counts["block"] else "**PASS**"),
+        f"{counts['pass']} pass.** Verdict: "
+        + ("**BLOCK**" if counts["block"] else "**PASS**"),
         "",
         f"Policy: block at `{policy['block_at']}` or above, "
         f"warn at `{policy['warn_at']}` or above. "
@@ -458,11 +615,15 @@ def render(rows: list[dict], policy: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Judge scanner findings against the policy")
+    parser = argparse.ArgumentParser(
+        description="Judge scanner findings against the policy"
+    )
     parser.add_argument("--gitleaks", type=Path)
     parser.add_argument("--semgrep", type=Path)
     parser.add_argument("--trivy", type=Path)
     parser.add_argument("--trivy-image", type=Path)
+    parser.add_argument("--zizmor", type=Path)
+    parser.add_argument("--actionlint", type=Path)
     parser.add_argument("--json-report", type=Path)
     parser.add_argument("--summary", type=Path)
     args = parser.parse_args(argv)
@@ -479,6 +640,10 @@ def main(argv: list[str] | None = None) -> int:
             findings += normalise_trivy(args.trivy)
         if args.trivy_image:
             findings += normalise_trivy(args.trivy_image, "trivy-image")
+        if args.zizmor:
+            findings += normalise_zizmor(args.zizmor)
+        if args.actionlint:
+            findings += normalise_actionlint(args.actionlint)
         rows = collapse(decide(findings, policy, suppressions, date.today()))
     except PolicyError as exc:
         print(f"::error::policy layer cannot decide: {exc}")
@@ -497,7 +662,9 @@ def main(argv: list[str] | None = None) -> int:
         args.json_report.write_text(
             json.dumps(
                 {
-                    "verdict": "block" if any(r["verdict"] == "block" for r in rows) else "pass",
+                    "verdict": "block"
+                    if any(r["verdict"] == "block" for r in rows)
+                    else "pass",
                     "policy": policy,
                     "findings": rows,
                 },
