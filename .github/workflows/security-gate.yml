@@ -43,6 +43,7 @@ name: security-gate
 #   ghcr.io/gitleaks/gitleaks   v8.30.1
 #   semgrep/semgrep             1.189.0
 #   aquasec/trivy               0.77.0
+#   trufflesecurity/trufflehog  3.100.1
 #   ghcr.io/zizmorcore/zizmor   1.33.1
 #   rhysd/actionlint            1.7.12
 
@@ -64,6 +65,7 @@ env:
   GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
   SEMGREP_IMAGE: semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
   TRIVY_IMAGE: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  TRUFFLEHOG_IMAGE: trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452
   ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
   ACTIONLINT_IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   # The vulnerability database is fetched data, and it moves: three runs of the
@@ -153,6 +155,73 @@ jobs:
         with:
           name: scan-secrets
           path: security-results/gitleaks.*
+          if-no-files-found: warn
+
+  # 2b. Secrets, again, but this time the scanner is allowed to check. gitleaks
+  #     matches a pattern and stops there, so nothing it finds is verified. This
+  #     job takes the same history and asks the provider whether each candidate
+  #     answers, which is the only way a secret can be called verified.
+  #
+  #     It is the one scanner here that keeps network access on purpose, and the
+  #     consequence is worth saying out loud: a candidate credential is sent to the
+  #     provider that issues it. That is what verification means. It never writes
+  #     anything, and it runs on a read-only mount of the checkout.
+  secrets-verified:
+    name: secrets-verified (trufflehog)
+    if: ${{ !inputs.mirror }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Check the history and verify what it finds
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULTS"
+          status=0
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 2g --cpus 2 --pids-limit 256 \
+            -v "$PWD:/repo:ro" \
+            -v "$PWD/$RESULTS:/out" \
+            -e HOME=/tmp \
+            "$TRUFFLEHOG_IMAGE" \
+            git file:///repo \
+              --json \
+              --no-update \
+              --log-level=error \
+            > "$RESULTS/trufflehog.jsonl" || status=$?
+          # 0 is nothing found, 183 is findings. Anything else is trufflehog
+          # itself failing, and then there is no report to judge.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 183 ]; then
+            echo "::error::trufflehog itself failed with exit code $status"
+            exit "$status"
+          fi
+          echo "trufflehog exit $status; $(wc -l < "$RESULTS/trufflehog.jsonl") finding line(s)"
+          echo "verified lines: $(grep -c '"Verified":true' "$RESULTS/trufflehog.jsonl" || true)"
+
+      - name: Keep the raw output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: scan-secrets-verified
+          path: security-results/trufflehog.jsonl
           if-no-files-found: warn
 
   # 2. Code. Static analysis with the rules vendored in this repository, so the
@@ -513,7 +582,7 @@ jobs:
   #    land on the pull request without failing it.
   policy:
     name: policy (pass, warn, block)
-    needs: [secrets, code, deps, image, workflows]
+    needs: [secrets, secrets-verified, code, deps, image, workflows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -548,6 +617,7 @@ jobs:
           mkdir -p "$RESULTS"
           python .gates/policy.py \
             --gitleaks scans/gitleaks.json \
+            --trufflehog scans/trufflehog.jsonl \
             --semgrep scans/semgrep.json \
             --trivy scans/trivy.json \
             --trivy-image scans/trivy-image.json \
