@@ -28,8 +28,14 @@ name: gates
 #   * a new push to the same branch cancels the run in flight
 #
 # Changing the gate itself needs a human: this workflow fails any pull request
-# that touches .gates/ or .github/workflows/, unless the pull request carries the
-# label `gate-change-approved`, which only someone with write access can add.
+# that touches .gates/, .github/workflows/ or CODEOWNERS, unless the pull request
+# carries the label `gate-change-approved`, which only someone with write access
+# can add.
+#
+# The label is the weaker half of that control and the honest half is written
+# down in docs/security-model.md: a label is a thing the same person can add to
+# their own pull request. CODEOWNERS names the owner of the same three paths, so
+# the day a second account can review, one branch-rule checkbox turns it on.
 
 on:
   pull_request:
@@ -54,12 +60,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out the pull request
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -68,7 +74,7 @@ jobs:
             requirements-dev.txt
 
       - name: Cache mypy and ruff
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: |
             .mypy_cache
@@ -91,7 +97,7 @@ jobs:
           set -euo pipefail
           base="origin/$BASE_REF"
           git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
-          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows)"
+          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows CODEOWNERS)"
           if [ -z "$changed" ]; then
             echo "gate files untouched by this pull request"
             exit 0
@@ -120,7 +126,7 @@ jobs:
 
       - name: Check out the private acceptance suite
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           repository: ${{ github.repository_owner }}/dark-factory-holdout
           token: ${{ secrets.HOLDOUT_TOKEN }}
@@ -128,7 +134,7 @@ jobs:
 
       - name: Set up docker buildx with the Actions layer cache
         if: github.event_name == 'pull_request'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
 
       - name: Run the gate
         env:
@@ -155,7 +161,7 @@ jobs:
 
       - name: Keep the gate report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: gates-report
           path: .gates/report.json
@@ -165,7 +171,7 @@ jobs:
         # Every run, red or green: the status file is written on every path out of
         # the gate, including a stage that blows up.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: gate-status
           path: .gates/gate-status.json

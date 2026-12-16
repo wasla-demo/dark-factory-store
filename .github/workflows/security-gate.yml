@@ -1,6 +1,6 @@
 name: security-gate
 
-# Four scanners, one decision layer.
+# Six scanners, one decision layer.
 #
 # How to read this file:
 #   * Each scanner is its own job, so one scanner's findings cannot hide
@@ -15,6 +15,10 @@ name: security-gate
 #     vulnerability with a published fix, always block. Everything else is
 #     decided by .gates/security-policy.json, which lives in the gate, so
 #     changing a threshold needs the gate-change-approved label.
+#   * Two of the scanners read the workflow files themselves: zizmor audits what
+#     a workflow grants and which actions it trusts, actionlint checks that the
+#     workflow is valid at all. Their findings are judged by the same policy
+#     layer as everything else, not by a verdict of their own.
 #
 # Determinism:
 #   * every action is pinned by commit SHA and every image by digest;
@@ -39,6 +43,8 @@ name: security-gate
 #   ghcr.io/gitleaks/gitleaks   v8.30.1
 #   semgrep/semgrep             1.189.0
 #   aquasec/trivy               0.77.0
+#   ghcr.io/zizmorcore/zizmor   1.33.1
+#   rhysd/actionlint            1.7.12
 
 on:
   pull_request:
@@ -58,6 +64,8 @@ env:
   GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
   SEMGREP_IMAGE: semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
   TRIVY_IMAGE: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+  ACTIONLINT_IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   # The vulnerability database is fetched data, and it moves: three runs of the
   # same image against a floating database reported three different CVE sets, so
   # suppressions could never settle. This is pinned by digest, not by the ":2"
@@ -78,6 +86,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
 
       - name: Scan the history, offline and read-only
         run: |
@@ -137,6 +164,24 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
 
       - name: Scan with the vendored ruleset, offline and read-only
         run: |
@@ -202,6 +247,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
       - name: Scan dependencies and image configuration
         run: |
           set -euo pipefail
@@ -264,6 +327,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
       - name: Build the image and export it
         run: |
           set -euo pipefail
@@ -317,13 +398,122 @@ jobs:
           path: security-results/trivy-image.*
           if-no-files-found: warn
 
-  # 5. The decision layer. It reads the four scanner outputs, applies the hard
+  # 5. The workflows themselves. Every other scanner reads the application or its
+  #    dependencies; none reads the file that decides what the gate runs. zizmor
+  #    audits what a workflow grants, which actions it trusts, and whether an
+  #    expression can carry attacker-controlled text into a shell. actionlint
+  #    checks that the file is a valid workflow at all, which GitHub would
+  #    otherwise only say at run time. Both run offline in pinned images, and
+  #    their findings are judged by .gates/policy.py like any other scanner's:
+  #    same fingerprints, same thresholds, same suppressions, no second verdict.
+  workflows:
+    name: workflows (zizmor, actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+
+      - name: Audit the workflows with zizmor
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULTS"
+          docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 1g --cpus 2 --pids-limit 256 \
+            --read-only --tmpfs /tmp:rw,size=64m \
+            --workdir /repo \
+            -v "$PWD:/repo:ro" \
+            -e HOME=/tmp \
+            -e ZIZMOR_OFFLINE=1 \
+            "$ZIZMOR_IMAGE" \
+            --offline --no-exit-codes --format=json .github/workflows \
+            > "$RESULTS/zizmor.json"
+
+      - name: Write SARIF for the Security tab
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 1g --cpus 2 --pids-limit 256 \
+            --read-only --tmpfs /tmp:rw,size=64m \
+            --workdir /repo \
+            -v "$PWD:/repo:ro" \
+            -e HOME=/tmp \
+            -e ZIZMOR_OFFLINE=1 \
+            "$ZIZMOR_IMAGE" \
+            --offline --format=sarif .github/workflows \
+            > "$RESULTS/zizmor.sarif"
+
+      - name: Lint the workflows with actionlint
+        run: |
+          set -euo pipefail
+          status=0
+          docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 1g --cpus 2 --pids-limit 256 \
+            --read-only --tmpfs /tmp:rw,size=64m \
+            --workdir /repo \
+            -v "$PWD:/repo:ro" \
+            -e HOME=/tmp \
+            "$ACTIONLINT_IMAGE" \
+            -no-color -format '{{json .}}' \
+            > "$RESULTS/actionlint.json" || status=$?
+          # actionlint exits 1 when it found problems and 0 when it did not. Any
+          # other code is actionlint itself failing, and then there is no report
+          # to judge, so the step fails instead of passing on an empty file.
+          if [ "$status" -gt 1 ]; then
+            echo "::error::actionlint itself failed with exit code $status"
+            exit "$status"
+          fi
+
+      - name: Keep the raw output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: scan-workflows
+          path: |
+            security-results/zizmor.json
+            security-results/zizmor.sarif
+            security-results/actionlint.json
+          if-no-files-found: warn
+
+  # 6. The decision layer. It reads the six scanner outputs, applies the hard
   #    rules, the policy thresholds and the suppressions, and exits non-zero only
   #    when something is a block. Warnings are printed as check annotations and
   #    land on the pull request without failing it.
   policy:
     name: policy (pass, warn, block)
-    needs: [secrets, code, deps, image]
+    needs: [secrets, code, deps, image, workflows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -338,6 +528,20 @@ jobs:
           path: scans
           merge-multiple: true
 
+      - name: Refuse to decide without the workflow scan
+        run: |
+          set -euo pipefail
+          # A scanner that never produced a report is not a scanner that found
+          # nothing. Without these two files the workflow files were never judged,
+          # so the decision job fails instead of passing on a partial scan.
+          for report in scans/zizmor.json scans/actionlint.json; do
+            if [ ! -s "$report" ]; then
+              echo "::error::$report is missing, so the workflows themselves were not judged. Failing instead of passing on a partial scan."
+              exit 1
+            fi
+            python -c 'import json,sys; json.load(open(sys.argv[1]))' "$report"
+          done
+
       - name: Decide
         run: |
           set -euo pipefail
@@ -347,6 +551,8 @@ jobs:
             --semgrep scans/semgrep.json \
             --trivy scans/trivy.json \
             --trivy-image scans/trivy-image.json \
+            --zizmor scans/zizmor.json \
+            --actionlint scans/actionlint.json \
             --json-report "$RESULTS/policy.json" \
             --summary "$RESULTS/policy.md"
           cat "$RESULTS/policy.md" >> "$GITHUB_STEP_SUMMARY"
@@ -361,12 +567,12 @@ jobs:
             security-results/policy.md
           if-no-files-found: warn
 
-  # 6. Publisher. The only job with write access, and only to security events.
+  # 7. Publisher. The only job with write access, and only to security events.
   #    It runs even when the decision was a block, because that is exactly when
   #    you want to read the findings in the Security tab.
   publish:
     name: publish findings (SARIF)
-    needs: [secrets, code, deps, image]
+    needs: [secrets, code, deps, image, workflows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -403,6 +609,13 @@ jobs:
         with:
           sarif_file: sarif/trivy.sarif
           category: trivy
+
+      - name: Upload workflow findings
+        if: hashFiles('sarif/zizmor.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          sarif_file: sarif/zizmor.sarif
+          category: zizmor
 
       - name: Upload image findings
         if: hashFiles('sarif/trivy-image.sarif') != ''

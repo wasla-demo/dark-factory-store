@@ -3,23 +3,33 @@ name: deploy-and-probe
 # The only workflow in this repository that touches a running system, and the only
 # way in is a gate that already passed.
 #
-# It triggers on security-gate alone, not on both gates, so one merge produces one
-# deployment instead of two. The gates workflow is still a condition: the first
-# step asks the API whether the gates run for the same commit also succeeded, and
-# the job stops if it did not. A failing pull request never reaches a deployment.
+# It runs on a push to main, and it waits for both gates on that exact commit
+# before it deploys anything: a push starts this workflow and both gates at the
+# same time, so the first step polls the API until gates and security-gate have a
+# successful run for the commit, and stops if either finished without one. A
+# commit that only exists on a branch never reaches a deployment.
+#
+# The deploy job runs in the `production` environment, so anything configured
+# there (a required reviewer, a wait timer, an environment secret) applies before
+# a single Coolify call is made.
 #
 # workflow_dispatch exists so a deployment can be retried after a secret or a
 # variable changes, without pushing an empty commit to main.
 on:
-  workflow_run:
-    workflows: [security-gate]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
     inputs:
       sha:
         description: commit to deploy; empty means the current tip of main
         required: false
+      expected_sha:
+        description: probe only, nothing is deployed; the commit the live app must report, so the probe's failure path can be tested
+        required: false
+      mirror:
+        description: maintenance only, nothing is deployed; copy the docker.io images into this repository's GHCR namespace and print the digests to pin
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,7 +42,7 @@ concurrency:
 env:
   COOLIFY_URL: ${{ vars.COOLIFY_URL }}
   COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
-  GATED_SHA: ${{ github.event.workflow_run.head_sha }}
+  GATED_SHA: ${{ github.sha }}
   # The probe's time bounds, stated here so a change to them is a visible change.
   HEALTH_TIMEOUT_SECONDS: 10
   LEAK_TIMEOUT_SECONDS: 5
@@ -40,10 +50,14 @@ env:
 jobs:
   deploy:
     name: deploy (coolify)
+    # A manual run that names a commit to expect is a probe test, not a
+    # deployment: it skips this job entirely and lets the probe run alone.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main')
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.expected_sha == '' && !inputs.mirror) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    environment:
+      name: production
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -65,7 +79,7 @@ jobs:
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
 
-      - name: Confirm the gates run for this commit also succeeded
+      - name: Wait for both gates to pass on this commit
         id: gates
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -88,25 +102,50 @@ jobs:
             exit 1
           fi
           echo "gated commit: $sha"
-          echo "GATED_SHA=$sha" >> "$GITHUB_ENV"
-
-          # Both gates have to be green on that exact commit. security-gate already
-          # ran for it by definition; this is the gates half of the condition.
-          runs="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" --max-time 60 \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/gates.yml/runs?per_page=100")"
-          ok="$(printf '%s' "$runs" | jq -r --arg sha "$sha" \
-            '[.workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | length')"
-          if [ "${ok:-0}" -lt 1 ]; then
-            echo "::error::the gates workflow has no successful run for $sha, so this commit is not deployable"
-            printf '%s' "$runs" | jq -r --arg sha "$sha" \
-              '.workflow_runs[] | select(.head_sha == $sha) | "\(.id) \(.status) \(.conclusion)"' || true
-            exit 1
-          fi
-          echo "gates: $ok successful run(s) for $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+          # A push to main starts this workflow and both gates at the same moment,
+          # so the gates are not a precondition to check, they are something to
+          # wait for. Both have to end in a successful run for this exact commit;
+          # a run that finished without one stops the deploy immediately, and the
+          # wait gives up after thirty minutes rather than hanging a runner.
+          deadline=$((SECONDS + 1800))
+          for workflow in gates.yml security-gate.yml; do
+            while :; do
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "::error::$workflow did not finish within thirty minutes, so this commit is not deployable"
+                exit 1
+              fi
+              runs="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" --max-time 60 \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?per_page=100")"
+              state="$(printf '%s' "$runs" | jq -r --arg sha "$sha" '
+                [.workflow_runs[] | select(.head_sha == $sha)]
+                | if length == 0 then "none"
+                  elif any(.[]; .conclusion == "success") then "success"
+                  elif all(.[]; .status == "completed") then "failed"
+                  else "running" end')"
+              case "$state" in
+                success)
+                  echo "$workflow: successful run for $sha"
+                  break
+                  ;;
+                failed)
+                  echo "::error::$workflow has no successful run for $sha, so this commit is not deployable"
+                  printf '%s' "$runs" | jq -r --arg sha "$sha" \
+                    '.workflow_runs[] | select(.head_sha == $sha) | "\(.id) \(.status) \(.conclusion)"' || true
+                  exit 1
+                  ;;
+                *)
+                  echo "$workflow: $state for $sha, waiting"
+                  sleep 20
+                  ;;
+              esac
+            done
+          done
+
       - name: Normalise the Coolify base URL
+        id: api
         run: |
           set -euo pipefail
           url="${COOLIFY_URL%/}"
@@ -115,11 +154,15 @@ jobs:
             *) url="https://$url" ;;
           esac
           echo "coolify base: $url"
-          echo "COOLIFY_API=$url" >> "$GITHUB_ENV"
+          # An output, not $GITHUB_ENV: a value that is written to the environment
+          # file is a value any later step can read, and zizmor is right that that
+          # is a wider channel than this job needs.
+          echo "api=$url" >> "$GITHUB_OUTPUT"
 
       - name: Check the token, the URL and the app before deploying anything
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_API: ${{ steps.api.outputs.api }}
         run: |
           set -euo pipefail
           # One call that proves the token, the URL and the app id together. A
@@ -149,6 +192,7 @@ jobs:
         id: trigger
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_API: ${{ steps.api.outputs.api }}
         run: |
           set -euo pipefail
           # The token travels in a header and never in the URL, so it cannot end up
@@ -170,6 +214,7 @@ jobs:
       - name: Poll the deployment until it finishes
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_API: ${{ steps.api.outputs.api }}
           DEPLOYMENT_UUID: ${{ steps.trigger.outputs.deployment_uuid }}
         run: |
           set -euo pipefail
@@ -196,10 +241,17 @@ jobs:
   probe:
     name: probe (live app)
     needs: deploy
+    # Runs after a successful deployment, or on its own when a manual run names
+    # the commit to expect. The second form deploys nothing, which is what makes
+    # it safe to use for proving that the commit check actually fails.
+    if: >-
+      always() && !inputs.mirror &&
+      (needs.deploy.result == 'success' || inputs.expected_sha != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Normalise the Coolify base URL
+        id: api
         run: |
           set -euo pipefail
           url="${COOLIFY_URL%/}"
@@ -207,13 +259,15 @@ jobs:
             http://*|https://*) ;;
             *) url="https://$url" ;;
           esac
-          echo "COOLIFY_API=$url" >> "$GITHUB_ENV"
+          echo "api=$url" >> "$GITHUB_OUTPUT"
 
       - name: Read /health, check the commit, and check the leak paths
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-          # The deploy job resolved this, including for a manual run.
-          GATED_SHA: ${{ needs.deploy.outputs.sha }}
+          COOLIFY_API: ${{ steps.api.outputs.api }}
+          # The deploy job resolved this, unless a manual run named the commit to
+          # expect, in which case that is what the live app has to report.
+          GATED_SHA: ${{ inputs.expected_sha || needs.deploy.outputs.sha }}
         run: |
           set -euo pipefail
           app="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
@@ -276,3 +330,80 @@ jobs:
             exit 1
           fi
           echo "probe passed: commit matches, inside the time bound, no leak path served"
+
+  # Maintenance, not part of a deployment: it copies every docker.io image the
+  # gate uses into this repository's own GHCR namespace, where pulls are anonymous
+  # and not rate limited by IP, and prints the digest to pin. docker.io rate limits
+  # anonymous pulls by runner IP, and when a runner is over the limit every pull
+  # fails with "authentication required - incorrect username or password" and the
+  # scanner job dies before it starts.
+  #
+  # It lives in this workflow because this is the workflow that can be dispatched
+  # on main; a workflow needs its trigger on the default branch before GitHub will
+  # offer a Run workflow button for it. It has to pull from docker.io once to do
+  # its job, so it can fail for the reason it exists: retrying is cheap, and the
+  # limit is per IP, so another runner may get through.
+  mirror:
+    name: mirror (docker.io to ghcr)
+    if: github.event_name == 'workflow_dispatch' && inputs.mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: semgrep
+            tag: 1.189.0
+            source: docker.io/semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+          - name: trivy
+            tag: 0.77.0
+            source: docker.io/aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          - name: actionlint
+            tag: 1.7.12
+            source: docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          - name: python
+            tag: 3.12-slim
+            source: docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    steps:
+      # Every value that comes from the workflow is handed to the shell through
+      # env, never pasted into the script text. A `${{ }}` expansion inside a run
+      # block is a string the shell then executes, and zizmor is right to call that
+      # an injection channel: the actor name is attacker-influenced on a fork.
+      - name: Log in to GHCR with the run's own token
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+
+      - name: Copy the image into this namespace
+        env:
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ matrix.name }}
+          TAG: ${{ matrix.tag }}
+          SOURCE: ${{ matrix.source }}
+        run: |
+          set -euo pipefail
+          target="ghcr.io/$OWNER/$NAME:$TAG"
+          docker pull "$SOURCE"
+          docker tag "$SOURCE" "$target"
+          pushed="$(docker push "$target" 2>&1)"
+          printf '%s\n' "$pushed"
+          digest="$(printf '%s' "$pushed" | sed -n 's/^digest: \(sha256:[0-9a-f]*\) size:.*/\1/p' | tail -1)"
+          if [ -z "$digest" ]; then
+            echo "::error::could not read the digest out of the push output for $NAME"
+            exit 1
+          fi
+          pinned="ghcr.io/$OWNER/$NAME@$digest"
+          echo "::notice::$NAME pins to $pinned"
+          {
+            echo "### $NAME"
+            echo ""
+            echo '```'
+            echo "$pinned"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

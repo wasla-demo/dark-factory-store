@@ -3,6 +3,7 @@
 
     python .gates/policy.py --gitleaks gitleaks.json --semgrep semgrep.json \
         --trivy trivy.json --trivy-image trivy-image.json \
+        --zizmor zizmor.json --actionlint actionlint.json \
         --json-report policy.json --summary summary.md
 
 Three outcomes, one per finding and one for the run:
@@ -23,6 +24,12 @@ Everything else is decided by .gates/security-policy.json, which lives in the
 gate, so changing a threshold is a change to the gate and needs the label like
 any other.
 
+Two of the scanners read the workflow files themselves: zizmor audits what a
+workflow grants and which actions it trusts, actionlint checks that the workflow
+is a valid one at all. They are not a second opinion: their findings enter this
+list, take a fingerprint, and are blocked, warned or suppressed by the same
+thresholds as everything else.
+
 Suppressions live in .gates/suppressions.json. An entry names one fingerprint, a
 reason from the fixed list in the policy file, and an expiry date no more than
 `max_days` away. An expired entry stops suppressing on its own, and the finding
@@ -35,6 +42,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -70,6 +78,11 @@ CATEGORIES: list[tuple[str, str, bool]] = [
     ("DS-0002", "container.root-user", True),
     ("run-shell-injection", "ci.shell-injection", False),
     ("github-actions-mutable-action-tag", "ci.unpinned-action", False),
+    # zizmor sees the same two problems from the workflow side. Sharing the
+    # category means a problem both tools report collapses into one row when they
+    # point at the same text, and stays two rows when they do not.
+    ("zizmor/template-injection", "ci.shell-injection", False),
+    ("zizmor/unpinned-uses", "ci.unpinned-action", False),
     ("use-defused-xml", "python.unsafe-xml", False),
     ("dynamic-urllib-use", "python.dynamic-url", False),
 ]
@@ -158,12 +171,34 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
         raise PolicyError(f"{path.name} needs a non-empty suppressions.reasons list")
     if not isinstance(max_days, int) or max_days <= 0:
         raise PolicyError(f"{path.name} needs suppressions.max_days as a positive integer")
+    lint = raw.get("actionlint") or {}
+    lint_map = lint.get("severity")
+    if not isinstance(lint_map, dict) or not lint_map:
+        raise PolicyError(
+            f"{path.name} needs actionlint.severity, a non-empty map of error kind to severity"
+        )
+    graded = {}
+    for kind, severity in lint_map.items():
+        value = str(severity).lower()
+        if value not in SEVERITY_ORDER:
+            raise PolicyError(
+                f"{path.name}: actionlint.severity[{kind}] is {severity!r}, "
+                f"which is not one of {', '.join(SEVERITY_ORDER)}"
+            )
+        graded[str(kind)] = value
+    lint_default = str(lint.get("default", "medium")).lower()
+    if lint_default not in SEVERITY_ORDER:
+        raise PolicyError(
+            f"{path.name}: actionlint.default must be one of {', '.join(SEVERITY_ORDER)}"
+        )
     return {
         "block_at": block_at,
         "warn_at": warn_at,
         "os_packages_at_most": os_cap,
         "reasons": reasons,
         "max_days": max_days,
+        "actionlint_severity": graded,
+        "actionlint_default": lint_default,
     }
 
 
@@ -259,6 +294,50 @@ def normalise_semgrep(path: Path) -> list[dict]:
     return findings
 
 
+# The OS families trivy names in Result.Type. Used only when trivy leaves
+# Result.Class empty, which is the case that made an unfixable OS package block a
+# run: the policy caps OS packages, and a cap that silently matches nothing is
+# worse than no cap, because it looks like a decision.
+OS_FAMILIES = {
+    "alpine",
+    "amazon",
+    "azurelinux",
+    "cbl-mariner",
+    "chainguard",
+    "debian",
+    "mariner",
+    "minimos",
+    "oracle",
+    "photon",
+    "redhat",
+    "rocky",
+    "suse",
+    "ubuntu",
+    "wolfi",
+}
+
+
+def result_class(result: dict) -> str:
+    """The class trivy gives a result, or the one it meant.
+
+    trivy labels an OS result "os-pkgs" and a language result "lang-pkgs", and the
+    policy caps OS packages because this repository cannot fix them. The label is
+    not always present: an image scanned from a tar can come back with Class empty,
+    and then the cap never fires and an unfixable package blocks the run. So when
+    the label is missing it is inferred from what trivy does say: an OS result
+    names its OS and version at the end of its target, and its Type is the OS
+    family. Anything still unknown stays unknown, and unknown is never capped.
+    """
+    stated = str(result.get("Class") or "").strip().lower()
+    if stated:
+        return stated
+    family = str(result.get("Type") or "").strip().lower()
+    target = str(result.get("Target") or "")
+    if family in OS_FAMILIES or re.search(r"\([a-z0-9.]+ [0-9][^)]*\)$", target):
+        return "os-pkgs"
+    return ""
+
+
 def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
     raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     findings = []
@@ -266,7 +345,7 @@ def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
         target = str(result.get("Target") or "")
         # "os-pkgs" or "lang-pkgs": an OS package is the base image's problem,
         # a language package is this repository's.
-        pkg_class = str(result.get("Class") or "")
+        pkg_class = result_class(result)
         for vuln in result.get("Vulnerabilities") or []:
             fixed = str(vuln.get("FixedVersion") or "").strip()
             findings.append(
@@ -311,6 +390,107 @@ def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
                     "fixable": False,
                 }
             )
+    return findings
+
+
+# zizmor grades its own findings, so its severity is read from the report rather
+# than invented here. Its confidence is a separate axis and is not folded in.
+ZIZMOR_SEVERITY = {
+    "informational": "info",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
+
+# actionlint grades nothing: every error is an error. How each kind of error is
+# graded therefore lives in .gates/security-policy.json under "actionlint", so it
+# can be tuned the same way a threshold is, without touching this file.
+
+
+def zizmor_location(row: dict) -> dict:
+    """The primary location of a zizmor finding, or its first one.
+
+    One finding carries several locations: the primary one is where the problem
+    is, the others are the surrounding feature it was found in.
+    """
+    locations = [loc for loc in row.get("locations") or [] if isinstance(loc, dict)]
+    for location in locations:
+        symbolic = location.get("symbolic") or {}
+        if str(symbolic.get("kind") or "") == "Primary":
+            return location
+    return locations[0] if locations else {}
+
+
+def normalise_zizmor(path: Path) -> list[dict]:
+    """zizmor --format=json: a flat array of workflow audit findings.
+
+    This format counts lines from 0 (`row`), unlike every other scanner here, so
+    the line is turned into a 1-based one before it reaches a fingerprint or an
+    annotation. An ignored finding is one the workflow or the repository already
+    told zizmor to skip, so it is not a finding for this layer either.
+    """
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    findings = []
+    for row in rows if isinstance(rows, list) else []:
+        if row.get("ignored"):
+            continue
+        determinations = row.get("determinations") or {}
+        if isinstance(determinations, list):
+            determinations = determinations[0] if determinations else {}
+        severity = str(determinations.get("severity") or "medium").lower()
+        location = zizmor_location(row)
+        symbolic = location.get("symbolic") or {}
+        local = (symbolic.get("key") or {}).get("Local") or {}
+        path_text = str(local.get("verbatim_path") or "").removeprefix("./")
+        concrete = location.get("concrete") or {}
+        start = (concrete.get("location") or {}).get("start_point") or {}
+        line = int(start.get("row") or 0) + 1 if path_text else 0
+        feature = str(concrete.get("feature") or "")
+        ident = str(row.get("ident") or "unknown")
+        findings.append(
+            {
+                "tool": "zizmor",
+                "rule": f"zizmor/{ident}",
+                "path": path_text,
+                "line": line,
+                "severity": ZIZMOR_SEVERITY.get(severity, "medium"),
+                "message": str(row.get("desc") or ident).splitlines()[0][:200],
+                "anchor": text_anchor(feature) or source_anchor(path_text, line, line),
+                "verified": False,
+                "fixable": False,
+            }
+        )
+    return findings
+
+
+def normalise_actionlint(path: Path, policy: dict) -> list[dict]:
+    """actionlint -format '{{json .}}': the workflow files parsed and checked.
+
+    actionlint reports no severity, so the table in the policy file decides what
+    each kind of error is worth. The anchor is the source line the error points
+    at, read from the tree, so moving the workflow around does not change the
+    fingerprint.
+    """
+    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    findings = []
+    for row in rows if isinstance(rows, list) else []:
+        kind = str(row.get("kind") or "unknown")
+        path_text = str(row.get("filepath") or "")
+        line = int(row.get("line") or 0)
+        findings.append(
+            {
+                "tool": "actionlint",
+                "rule": f"actionlint/{kind}",
+                "path": path_text,
+                "line": line,
+                "severity": policy["actionlint_severity"].get(kind, policy["actionlint_default"]),
+                "message": str(row.get("message") or "").splitlines()[0][:200],
+                "anchor": source_anchor(path_text, line, line)
+                or text_anchor(str(row.get("snippet") or "")),
+                "verified": False,
+                "fixable": False,
+            }
+        )
     return findings
 
 
@@ -412,7 +592,8 @@ def collapse(findings: list[dict]) -> list[dict]:
     for row in merged.values():
         row["tools"] = sorted(set(row["tools"]))
     return sorted(
-        merged.values(), key=lambda row: (order[row["verdict"]], row["path"], row["line"])
+        merged.values(),
+        key=lambda row: (order[row["verdict"]], row["path"], row["line"]),
     )
 
 
@@ -448,6 +629,19 @@ def render(rows: list[dict], policy: dict) -> str:
         "| verdict | tool | rule | where | severity | fingerprint | why |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    classes: dict[str, int] = {}
+    for row in rows:
+        name = str(row.get("class") or "")
+        if name:
+            classes[name] = classes.get(name, 0) + 1
+    if classes:
+        lines.append("")
+        lines.append(
+            "Result classes the scans reported: "
+            + ", ".join(f"`{name}` {count}" for name, count in sorted(classes.items()))
+            + ". The OS-package cap only applies to `os-pkgs`, so this line is how you "
+            "see it matching rather than assuming it does."
+        )
     for row in rows:
         where = f"`{row['path']}`" + (f":{row['line']}" if row["line"] else "")
         lines.append(
@@ -463,6 +657,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--semgrep", type=Path)
     parser.add_argument("--trivy", type=Path)
     parser.add_argument("--trivy-image", type=Path)
+    parser.add_argument("--zizmor", type=Path)
+    parser.add_argument("--actionlint", type=Path)
     parser.add_argument("--json-report", type=Path)
     parser.add_argument("--summary", type=Path)
     args = parser.parse_args(argv)
@@ -479,6 +675,10 @@ def main(argv: list[str] | None = None) -> int:
             findings += normalise_trivy(args.trivy)
         if args.trivy_image:
             findings += normalise_trivy(args.trivy_image, "trivy-image")
+        if args.zizmor:
+            findings += normalise_zizmor(args.zizmor)
+        if args.actionlint:
+            findings += normalise_actionlint(args.actionlint, policy)
         rows = collapse(decide(findings, policy, suppressions, date.today()))
     except PolicyError as exc:
         print(f"::error::policy layer cannot decide: {exc}")
