@@ -3,7 +3,8 @@
   "note": "The decision layer's thresholds. This file is part of the gate: changing it needs the gate-change-approved label like any other change under .gates/. Two rules are not reachable from here and are hard-coded in .gates/policy.py: a verified secret blocks, and a CRITICAL vulnerability with a published fix blocks.",
   "verdict": {
     "block_at_or_above": "high",
-    "warn_at_or_above": "medium"
+    "warn_at_or_above": "medium",
+    "os_packages_at_most": "warn"
   },
   "suppressions": {
     "max_days": 90,
