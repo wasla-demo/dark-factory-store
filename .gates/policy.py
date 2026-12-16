@@ -102,6 +102,30 @@ def text_anchor(text: str) -> str:
     return hashlib.sha256(collapsed.encode()).hexdigest()[:16]
 
 
+def source_anchor(path: str, start: int, end: int) -> str:
+    """Identity from the source text the scanner pointed at, read from the tree.
+
+    The open-source semgrep engine reports extra.lines as the placeholder
+    "requires login", so the matched text is taken from the checked-out file
+    instead. Returns "" when the file or the range cannot be read, and the caller
+    then falls back to the line number.
+    """
+    if not path or start <= 0:
+        return ""
+    try:
+        target = (ROOT / path).resolve()
+    except OSError:
+        return ""
+    if target != ROOT and ROOT not in target.parents:
+        return ""
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    last = end if end and end >= start else start
+    return text_anchor("\n".join(lines[start - 1 : last]))
+
+
 def classify(rule_id: str) -> tuple[str, bool]:
     for prefix, category, file_level in CATEGORIES:
         if rule_id.startswith(prefix):
@@ -205,15 +229,19 @@ def normalise_semgrep(path: Path) -> list[dict]:
         extra = row.get("extra") or {}
         severity = str(extra.get("severity") or "WARNING").lower()
         severity = {"error": "high", "warning": "medium", "info": "info"}.get(severity, "medium")
+        start = int(((row.get("start") or {}).get("line")) or 0)
+        end = int(((row.get("end") or {}).get("line")) or 0)
+        path = str(row.get("path") or "")
         findings.append(
             {
                 "tool": "semgrep",
                 "rule": str(row.get("check_id") or "unknown"),
-                "path": str(row.get("path") or ""),
-                "line": int(((row.get("start") or {}).get("line")) or 0),
+                "path": path,
+                "line": start,
                 "severity": severity,
                 "message": str(extra.get("message") or "").splitlines()[0][:200],
-                "anchor": text_anchor(str(extra.get("lines") or "")),
+                "anchor": source_anchor(path, start, end)
+                or text_anchor(str(extra.get("lines") or "")),
                 "verified": False,
                 "fixable": False,
             }
@@ -258,7 +286,12 @@ def normalise_trivy(path: Path) -> list[dict]:
                     "line": int(cause.get("StartLine") or 0),
                     "severity": str(misconfig.get("Severity") or "UNKNOWN").lower(),
                     "message": str(misconfig.get("Title") or ""),
-                    "anchor": text_anchor(cause_text),
+                    "anchor": text_anchor(cause_text)
+                    or source_anchor(
+                        str(misconfig.get("Target") or target),
+                        int(cause.get("StartLine") or 0),
+                        int(cause.get("EndLine") or 0),
+                    ),
                     "verified": False,
                     "fixable": False,
                 }
@@ -266,17 +299,38 @@ def normalise_trivy(path: Path) -> list[dict]:
     return findings
 
 
+def occurrences(findings: list[dict]) -> dict[int, int]:
+    """How many earlier findings in the same file share this one's anchor.
+
+    Two findings with byte-identical source text in one file are distinct
+    locations, so the second and later ones carry a counter. Adding a line that
+    matches nothing does not change any counter, which is the point: only another
+    copy of the same text renumbers.
+    """
+    seen: dict[tuple[str, str, str], int] = {}
+    counters: dict[int, int] = {}
+    order = sorted(range(len(findings)), key=lambda i: (findings[i]["path"], findings[i]["line"]))
+    for index in order:
+        finding = findings[index]
+        category, file_level = classify(finding["rule"])
+        anchor = "" if file_level else finding["anchor"] or str(finding["line"])
+        key = (category, str(finding["path"]), anchor)
+        counters[index] = seen.get(key, 0)
+        seen[key] = counters[index] + 1
+    return counters
+
+
 def decide(
     findings: list[dict], policy: dict, suppressions: dict[str, dict], today: date
 ) -> list[dict]:
-    for finding in findings:
+    counters = occurrences(findings)
+    for index, finding in enumerate(findings):
         category, file_level = classify(finding["rule"])
         finding["category"] = category
-        finding["fingerprint"] = fingerprint(
-            category,
-            finding["path"],
-            "" if file_level else finding["anchor"] or str(finding["line"]),
-        )
+        anchor = "" if file_level else finding["anchor"] or str(finding["line"])
+        if anchor and counters[index]:
+            anchor = f"{anchor}#{counters[index]}"
+        finding["fingerprint"] = fingerprint(category, finding["path"], anchor)
         finding["verdict"] = "pass"
         finding["why"] = ""
 
