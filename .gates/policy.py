@@ -158,25 +158,19 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
     block_at = str(verdict.get("block_at_or_above", "")).lower()
     warn_at = str(verdict.get("warn_at_or_above", "")).lower()
     if block_at not in SEVERITY_ORDER or warn_at not in SEVERITY_ORDER:
-        raise PolicyError(
-            f"{path.name} needs verdict.block_at_or_above and warn_at_or_above"
-        )
+        raise PolicyError(f"{path.name} needs verdict.block_at_or_above and warn_at_or_above")
     if SEVERITY_ORDER.index(warn_at) > SEVERITY_ORDER.index(block_at):
         raise PolicyError(f"{path.name}: warn_at_or_above is above block_at_or_above")
     os_cap = str(verdict.get("os_packages_at_most", "block")).lower()
     if os_cap not in ("block", "warn"):
-        raise PolicyError(
-            f"{path.name}: verdict.os_packages_at_most must be block or warn"
-        )
+        raise PolicyError(f"{path.name}: verdict.os_packages_at_most must be block or warn")
     suppressions = raw.get("suppressions") or {}
     reasons = suppressions.get("reasons")
     max_days = suppressions.get("max_days")
     if not isinstance(reasons, list) or not reasons:
         raise PolicyError(f"{path.name} needs a non-empty suppressions.reasons list")
     if not isinstance(max_days, int) or max_days <= 0:
-        raise PolicyError(
-            f"{path.name} needs suppressions.max_days as a positive integer"
-        )
+        raise PolicyError(f"{path.name} needs suppressions.max_days as a positive integer")
     lint = raw.get("actionlint") or {}
     lint_map = lint.get("severity")
     if not isinstance(lint_map, dict) or not lint_map:
@@ -235,9 +229,7 @@ def load_suppressions(policy: dict, path: Path = SUPPRESSIONS_PATH) -> dict[str,
         try:
             expires = date.fromisoformat(str(entry["expires"]))
         except ValueError as exc:
-            raise PolicyError(
-                f"suppression {index} has an expiry that is not a date"
-            ) from exc
+            raise PolicyError(f"suppression {index} has an expiry that is not a date") from exc
         if expires > ceiling:
             raise PolicyError(
                 f"suppression {index} expires after the {policy['max_days']}-day ceiling"
@@ -281,9 +273,7 @@ def normalise_semgrep(path: Path) -> list[dict]:
     for row in raw.get("results") or []:
         extra = row.get("extra") or {}
         severity = str(extra.get("severity") or "WARNING").lower()
-        severity = {"error": "high", "warning": "medium", "info": "info"}.get(
-            severity, "medium"
-        )
+        severity = {"error": "high", "warning": "medium", "info": "info"}.get(severity, "medium")
         start = int(((row.get("start") or {}).get("line")) or 0)
         end = int(((row.get("end") or {}).get("line")) or 0)
         path = str(row.get("path") or "")
@@ -493,9 +483,7 @@ def normalise_actionlint(path: Path, policy: dict) -> list[dict]:
                 "rule": f"actionlint/{kind}",
                 "path": path_text,
                 "line": line,
-                "severity": policy["actionlint_severity"].get(
-                    kind, policy["actionlint_default"]
-                ),
+                "severity": policy["actionlint_severity"].get(kind, policy["actionlint_default"]),
                 "message": str(row.get("message") or "").splitlines()[0][:200],
                 "anchor": source_anchor(path_text, line, line)
                 or text_anchor(str(row.get("snippet") or "")),
@@ -516,9 +504,7 @@ def occurrences(findings: list[dict]) -> dict[int, int]:
     """
     seen: dict[tuple[str, str, str], int] = {}
     counters: dict[int, int] = {}
-    order = sorted(
-        range(len(findings)), key=lambda i: (findings[i]["path"], findings[i]["line"])
-    )
+    order = sorted(range(len(findings)), key=lambda i: (findings[i]["path"], findings[i]["line"]))
     for index in order:
         finding = findings[index]
         category, file_level = classify(finding["rule"])
@@ -556,9 +542,7 @@ def decide(
         suppression = suppressions.get(finding["fingerprint"])
         if suppression and suppression["expires"] >= today:
             finding["verdict"] = "suppressed"
-            finding["why"] = (
-                f"suppressed until {suppression['expires']} ({suppression['reason']})"
-            )
+            finding["why"] = f"suppressed until {suppression['expires']} ({suppression['reason']})"
             continue
         if suppression:
             finding["why"] = f"suppression expired on {suppression['expires']}"
@@ -570,25 +554,17 @@ def decide(
         )
         if rank >= SEVERITY_ORDER.index(policy["block_at"]):
             finding["verdict"] = "block"
-            finding["why"] = (
-                finding["why"] or f"severity {finding['severity']} at or above block"
-            )
+            finding["why"] = finding["why"] or f"severity {finding['severity']} at or above block"
         elif rank >= SEVERITY_ORDER.index(policy["warn_at"]):
             finding["verdict"] = "warn"
-            finding["why"] = (
-                finding["why"] or f"severity {finding['severity']} at or above warn"
-            )
+            finding["why"] = finding["why"] or f"severity {finding['severity']} at or above warn"
 
         # An OS package comes from the base image. Nobody can fix it from this
         # repository, so blocking a pull request on it only teaches people to
         # route around the gate. The policy caps it, and the hard rules above
         # still win: a CRITICAL with a published fix is a block whatever this says.
         cap = policy.get("os_packages_at_most", "block")
-        if (
-            finding.get("class") == "os-pkgs"
-            and cap != "block"
-            and finding["verdict"] == "block"
-        ):
+        if finding.get("class") == "os-pkgs" and cap != "block" and finding["verdict"] == "block":
             finding["verdict"] = cap
             finding["why"] = (
                 f"{finding['why']}; capped at {cap} because it is an OS package, "
@@ -611,9 +587,7 @@ def collapse(findings: list[dict]) -> list[dict]:
         if order[finding["verdict"]] < order[current["verdict"]]:
             kept_tools = current["tools"]
             merged[key] = dict(finding, tools=kept_tools)
-        elif SEVERITY_ORDER.index(finding["severity"]) > SEVERITY_ORDER.index(
-            current["severity"]
-        ):
+        elif SEVERITY_ORDER.index(finding["severity"]) > SEVERITY_ORDER.index(current["severity"]):
             current["severity"] = finding["severity"]
     for row in merged.values():
         row["tools"] = sorted(set(row["tools"]))
@@ -646,8 +620,7 @@ def render(rows: list[dict], policy: dict) -> str:
         "## security gate",
         "",
         f"**{counts['block']} block, {counts['warn']} warn, {counts['suppressed']} suppressed, "
-        f"{counts['pass']} pass.** Verdict: "
-        + ("**BLOCK**" if counts["block"] else "**PASS**"),
+        f"{counts['pass']} pass.** Verdict: " + ("**BLOCK**" if counts["block"] else "**PASS**"),
         "",
         f"Policy: block at `{policy['block_at']}` or above, "
         f"warn at `{policy['warn_at']}` or above. "
@@ -679,9 +652,7 @@ def render(rows: list[dict], policy: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Judge scanner findings against the policy"
-    )
+    parser = argparse.ArgumentParser(description="Judge scanner findings against the policy")
     parser.add_argument("--gitleaks", type=Path)
     parser.add_argument("--semgrep", type=Path)
     parser.add_argument("--trivy", type=Path)
@@ -726,9 +697,7 @@ def main(argv: list[str] | None = None) -> int:
         args.json_report.write_text(
             json.dumps(
                 {
-                    "verdict": "block"
-                    if any(r["verdict"] == "block" for r in rows)
-                    else "pass",
+                    "verdict": "block" if any(r["verdict"] == "block" for r in rows) else "pass",
                     "policy": policy,
                     "findings": rows,
                 },
