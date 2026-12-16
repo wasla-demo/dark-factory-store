@@ -1,5 +1,17 @@
-# Replace @OWNER with your GitHub username (scripts/setup-github.sh does it for you).
-# Enable "Require review from Code Owners" on main only if a second account or an
-# org team can review; a solo account cannot approve its own pull request.
-/.github/workflows/  @OWNER
-/.gates/             @OWNER
+# Who has to review a change to the gate.
+#
+# These three paths are the gate: what it checks (.gates/), what runs it
+# (.github/workflows/) and who is trusted to change either (this file). They are
+# the same three paths the gates workflow refuses to let through unlabelled.
+#
+# Read this before relying on it: a CODEOWNERS file is not a control on its own.
+# It takes effect only when main has the branch rule "Require review from Code
+# Owners", and on this repository that rule is off on purpose. GitHub never lets
+# the author of a pull request approve it, this repository has one account with
+# write access, so switching the rule on today would block every pull request
+# forever, the owner's own included. docs/security-model.md says what has to
+# exist first.
+
+/.gates/            @wasla-demo
+/.github/workflows/ @wasla-demo
+/CODEOWNERS         @wasla-demo
