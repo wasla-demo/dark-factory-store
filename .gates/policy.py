@@ -2,7 +2,8 @@
 """The decision layer: turn scanner findings into pass, warn or block.
 
     python .gates/policy.py --gitleaks gitleaks.json --semgrep semgrep.json \
-        --trivy trivy.json --json-report policy.json --summary summary.md
+        --trivy trivy.json --trivy-image trivy-image.json \
+        --json-report policy.json --summary summary.md
 
 Three outcomes, one per finding and one for the run:
 
@@ -249,7 +250,7 @@ def normalise_semgrep(path: Path) -> list[dict]:
     return findings
 
 
-def normalise_trivy(path: Path) -> list[dict]:
+def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
     raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     findings = []
     for result in raw.get("Results") or []:
@@ -258,7 +259,7 @@ def normalise_trivy(path: Path) -> list[dict]:
             fixed = str(vuln.get("FixedVersion") or "").strip()
             findings.append(
                 {
-                    "tool": "trivy",
+                    "tool": tool,
                     "rule": str(vuln.get("VulnerabilityID") or "CVE-unknown"),
                     "path": target,
                     "line": 0,
@@ -280,7 +281,7 @@ def normalise_trivy(path: Path) -> list[dict]:
             )
             findings.append(
                 {
-                    "tool": "trivy",
+                    "tool": tool,
                     "rule": str(misconfig.get("ID") or "MISCONFIG"),
                     "path": str(misconfig.get("Target") or target),
                     "line": int(cause.get("StartLine") or 0),
@@ -435,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gitleaks", type=Path)
     parser.add_argument("--semgrep", type=Path)
     parser.add_argument("--trivy", type=Path)
+    parser.add_argument("--trivy-image", type=Path)
     parser.add_argument("--json-report", type=Path)
     parser.add_argument("--summary", type=Path)
     args = parser.parse_args(argv)
@@ -449,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
             findings += normalise_semgrep(args.semgrep)
         if args.trivy:
             findings += normalise_trivy(args.trivy)
+        if args.trivy_image:
+            findings += normalise_trivy(args.trivy_image, "trivy-image")
         rows = collapse(decide(findings, policy, suppressions, date.today()))
     except PolicyError as exc:
         print(f"::error::policy layer cannot decide: {exc}")
