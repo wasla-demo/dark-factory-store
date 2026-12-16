@@ -2,7 +2,8 @@
 """The decision layer: turn scanner findings into pass, warn or block.
 
     python .gates/policy.py --gitleaks gitleaks.json --semgrep semgrep.json \
-        --trivy trivy.json --json-report policy.json --summary summary.md
+        --trivy trivy.json --trivy-image trivy-image.json \
+        --json-report policy.json --summary summary.md
 
 Three outcomes, one per finding and one for the run:
 
@@ -147,6 +148,9 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
         raise PolicyError(f"{path.name} needs verdict.block_at_or_above and warn_at_or_above")
     if SEVERITY_ORDER.index(warn_at) > SEVERITY_ORDER.index(block_at):
         raise PolicyError(f"{path.name}: warn_at_or_above is above block_at_or_above")
+    os_cap = str(verdict.get("os_packages_at_most", "block")).lower()
+    if os_cap not in ("block", "warn"):
+        raise PolicyError(f"{path.name}: verdict.os_packages_at_most must be block or warn")
     suppressions = raw.get("suppressions") or {}
     reasons = suppressions.get("reasons")
     max_days = suppressions.get("max_days")
@@ -154,7 +158,13 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
         raise PolicyError(f"{path.name} needs a non-empty suppressions.reasons list")
     if not isinstance(max_days, int) or max_days <= 0:
         raise PolicyError(f"{path.name} needs suppressions.max_days as a positive integer")
-    return {"block_at": block_at, "warn_at": warn_at, "reasons": reasons, "max_days": max_days}
+    return {
+        "block_at": block_at,
+        "warn_at": warn_at,
+        "os_packages_at_most": os_cap,
+        "reasons": reasons,
+        "max_days": max_days,
+    }
 
 
 def load_suppressions(policy: dict, path: Path = SUPPRESSIONS_PATH) -> dict[str, dict]:
@@ -249,16 +259,19 @@ def normalise_semgrep(path: Path) -> list[dict]:
     return findings
 
 
-def normalise_trivy(path: Path) -> list[dict]:
+def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
     raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     findings = []
     for result in raw.get("Results") or []:
         target = str(result.get("Target") or "")
+        # "os-pkgs" or "lang-pkgs": an OS package is the base image's problem,
+        # a language package is this repository's.
+        pkg_class = str(result.get("Class") or "")
         for vuln in result.get("Vulnerabilities") or []:
             fixed = str(vuln.get("FixedVersion") or "").strip()
             findings.append(
                 {
-                    "tool": "trivy",
+                    "tool": tool,
                     "rule": str(vuln.get("VulnerabilityID") or "CVE-unknown"),
                     "path": target,
                     "line": 0,
@@ -266,6 +279,7 @@ def normalise_trivy(path: Path) -> list[dict]:
                     "message": f"{vuln.get('PkgName')} {vuln.get('InstalledVersion')}"
                     + (f" -> {fixed}" if fixed else ", no fix published"),
                     "anchor": str(vuln.get("PkgName") or ""),
+                    "class": pkg_class,
                     "verified": False,
                     "fixable": bool(fixed),
                 }
@@ -280,12 +294,13 @@ def normalise_trivy(path: Path) -> list[dict]:
             )
             findings.append(
                 {
-                    "tool": "trivy",
+                    "tool": tool,
                     "rule": str(misconfig.get("ID") or "MISCONFIG"),
                     "path": str(misconfig.get("Target") or target),
                     "line": int(cause.get("StartLine") or 0),
                     "severity": str(misconfig.get("Severity") or "UNKNOWN").lower(),
                     "message": str(misconfig.get("Title") or ""),
+                    "class": pkg_class,
                     "anchor": text_anchor(cause_text)
                     or source_anchor(
                         str(misconfig.get("Target") or target),
@@ -363,6 +378,18 @@ def decide(
         elif rank >= SEVERITY_ORDER.index(policy["warn_at"]):
             finding["verdict"] = "warn"
             finding["why"] = finding["why"] or f"severity {finding['severity']} at or above warn"
+
+        # An OS package comes from the base image. Nobody can fix it from this
+        # repository, so blocking a pull request on it only teaches people to
+        # route around the gate. The policy caps it, and the hard rules above
+        # still win: a CRITICAL with a published fix is a block whatever this says.
+        cap = policy.get("os_packages_at_most", "block")
+        if finding.get("class") == "os-pkgs" and cap != "block" and finding["verdict"] == "block":
+            finding["verdict"] = cap
+            finding["why"] = (
+                f"{finding['why']}; capped at {cap} because it is an OS package, "
+                "which this repository cannot fix"
+            )
     return findings
 
 
@@ -435,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gitleaks", type=Path)
     parser.add_argument("--semgrep", type=Path)
     parser.add_argument("--trivy", type=Path)
+    parser.add_argument("--trivy-image", type=Path)
     parser.add_argument("--json-report", type=Path)
     parser.add_argument("--summary", type=Path)
     args = parser.parse_args(argv)
@@ -449,6 +477,8 @@ def main(argv: list[str] | None = None) -> int:
             findings += normalise_semgrep(args.semgrep)
         if args.trivy:
             findings += normalise_trivy(args.trivy)
+        if args.trivy_image:
+            findings += normalise_trivy(args.trivy_image, "trivy-image")
         rows = collapse(decide(findings, policy, suppressions, date.today()))
     except PolicyError as exc:
         print(f"::error::policy layer cannot decide: {exc}")
