@@ -1,6 +1,18 @@
 {
   "note": "Scenario ids that passed on main, recorded by a run on main. The holdout stage reads this to tell a regression from a scenario that never passed. Changing it is a change to the gate: it needs the gate-change-approved label.",
-  "recorded_at": null,
-  "recorded_commit": null,
-  "scenarios": []
+  "recorded_at": "2026-12-16T22:17:43Z",
+  "recorded_commit": "8aff7d5",
+  "scenarios": [
+    ".holdout.tests.test_acceptance_boundaries::test_admin_endpoint_rejects_a_missing_token",
+    ".holdout.tests.test_acceptance_boundaries::test_carts_do_not_leak_between_shoppers",
+    ".holdout.tests.test_acceptance_boundaries::test_price_comes_from_the_catalog_not_the_request",
+    ".holdout.tests.test_acceptance_cart_quantity::test_adding_the_same_product_twice_accumulates",
+    ".holdout.tests.test_acceptance_cart_quantity::test_cart_total_sums_quantities_across_lines",
+    ".holdout.tests.test_acceptance_cart_quantity::test_line_total_counts_every_unit",
+    ".holdout.tests.test_acceptance_cart_quantity::test_removing_a_line_leaves_the_rest",
+    ".holdout.tests.test_acceptance_checkout::test_cannot_oversell_what_is_left",
+    ".holdout.tests.test_acceptance_checkout::test_checkout_charges_quantity_times_price",
+    ".holdout.tests.test_acceptance_checkout::test_declined_card_leaves_stock_and_cart_alone",
+    ".holdout.tests.test_acceptance_checkout::test_stock_drops_by_the_quantity_sold"
+  ]
 }
