@@ -52,15 +52,6 @@ on:
     branches: [main]
   schedule:
     - cron: "17 3 * * 1"
-  # A manual dispatch is the maintenance path, not a second way to run the gate:
-  # its one job copies the docker.io images into this repository's own GHCR
-  # namespace and prints the digests to pin. Every scanner job is skipped for it.
-  workflow_dispatch:
-    inputs:
-      mirror:
-        description: copy the docker.io images into this repository's GHCR namespace and print the digests
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -84,76 +75,10 @@ env:
   RESULTS: security-results
 
 jobs:
-  # Maintenance, not part of the gate. docker.io rate limits anonymous pulls by
-  # IP, and a shared GitHub runner IP can be over the limit: the pull then fails
-  # with "authentication required - incorrect username or password" and the job
-  # dies before the scanner starts. Copying each image into this repository's own
-  # GHCR namespace removes that dependency: pulls from ghcr.io are anonymous and
-  # not limited by IP. The job prints the digest to pin, and the pinned reference
-  # is what the scanner jobs above use.
-  #
-  # It has to pull from docker.io once to do it, so it can fail for the very
-  # reason it exists. Retrying is cheap and the limit is per IP, so a different
-  # runner may succeed. This job never runs on a pull request or a push.
-  mirror:
-    name: mirror (docker.io to ghcr)
-    if: github.event_name == 'workflow_dispatch' && inputs.mirror
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: semgrep
-            tag: 1.189.0
-            source: docker.io/semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
-          - name: trivy
-            tag: 0.77.0
-            source: docker.io/aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
-          - name: actionlint
-            tag: 1.7.12
-            source: docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
-          - name: python
-            tag: 3.12-slim
-            source: docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
-    steps:
-      - name: Log in to GHCR with the run's own token
-        run: |
-          set -euo pipefail
-          printf '%s' "${{ secrets.GITHUB_TOKEN }}" \
-            | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
-
-      - name: Copy ${{ matrix.name }} into this namespace
-        run: |
-          set -euo pipefail
-          target="ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:${{ matrix.tag }}"
-          docker pull "${{ matrix.source }}"
-          docker tag "${{ matrix.source }}" "$target"
-          pushed="$(docker push "$target" 2>&1)"
-          printf '%s\n' "$pushed"
-          digest="$(printf '%s' "$pushed" | sed -n 's/^digest: \(sha256:[0-9a-f]*\) size:.*/\1/p' | tail -1)"
-          if [ -z "$digest" ]; then
-            echo "::error::could not read the digest out of the push output for ${{ matrix.name }}"
-            exit 1
-          fi
-          pinned="ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}@$digest"
-          echo "::notice::${{ matrix.name }} pins to $pinned"
-          {
-            echo "### ${{ matrix.name }}"
-            echo ""
-            echo '```'
-            echo "$pinned"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
   # 1. Secrets. Every commit, not just the diff, because a credential that was
   #    committed and then deleted is still in the history and still leaked.
   #    --redact keeps the value out of this log. The container has no network.
   secrets:
-    if: ${{ !inputs.mirror }}
     name: secrets (gitleaks)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -223,7 +148,7 @@ jobs:
               --report-path /out/gitleaks.sarif
 
       - name: Keep the raw output
-        if: always() && !inputs.mirror
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: scan-secrets
@@ -234,7 +159,6 @@ jobs:
   #    scan is offline and identical on every run. No --error: the decision layer
   #    decides what a finding means, not the scanner's exit code.
   code:
-    if: ${{ !inputs.mirror }}
     name: code (semgrep)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -305,7 +229,7 @@ jobs:
               --metrics=off
 
       - name: Keep the raw output
-        if: always() && !inputs.mirror
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: scan-code
@@ -317,7 +241,6 @@ jobs:
   #    timestamp is recorded by the decision layer so a changed verdict can be
   #    traced to a changed database rather than to a changed commit.
   deps:
-    if: ${{ !inputs.mirror }}
     name: dependencies (trivy)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -384,7 +307,7 @@ jobs:
               --exit-code 0
 
       - name: Keep the raw output
-        if: always() && !inputs.mirror
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: scan-deps
@@ -398,7 +321,6 @@ jobs:
   #    and it is the only other step besides the dependency scan that keeps
   #    network access, because the vulnerability database is fetched data.
   image:
-    if: ${{ !inputs.mirror }}
     name: image (trivy)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -469,7 +391,7 @@ jobs:
               --exit-code 0
 
       - name: Keep the raw output
-        if: always() && !inputs.mirror
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: scan-image
@@ -485,7 +407,6 @@ jobs:
   #    their findings are judged by .gates/policy.py like any other scanner's:
   #    same fingerprints, same thresholds, same suppressions, no second verdict.
   workflows:
-    if: ${{ !inputs.mirror }}
     name: workflows (zizmor, actionlint)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -576,7 +497,7 @@ jobs:
           fi
 
       - name: Keep the raw output
-        if: always() && !inputs.mirror
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: scan-workflows
@@ -593,7 +514,7 @@ jobs:
   policy:
     name: policy (pass, warn, block)
     needs: [secrets, code, deps, image, workflows]
-    if: always() && !inputs.mirror
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -637,7 +558,7 @@ jobs:
           cat "$RESULTS/policy.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the decision
-        if: always() && !inputs.mirror
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: policy-decision
@@ -652,7 +573,7 @@ jobs:
   publish:
     name: publish findings (SARIF)
     needs: [secrets, code, deps, image, workflows]
-    if: always() && !inputs.mirror
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

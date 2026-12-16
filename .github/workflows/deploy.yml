@@ -26,6 +26,10 @@ on:
       expected_sha:
         description: probe only, nothing is deployed; the commit the live app must report, so the probe's failure path can be tested
         required: false
+      mirror:
+        description: maintenance only, nothing is deployed; copy the docker.io images into this repository's GHCR namespace and print the digests to pin
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,7 +53,8 @@ jobs:
     # A manual run that names a commit to expect is a probe test, not a
     # deployment: it skips this job entirely and lets the probe run alone.
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.expected_sha == '') ||
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.expected_sha == '' && !inputs.mirror) ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
     environment:
       name: production
@@ -240,7 +245,7 @@ jobs:
     # the commit to expect. The second form deploys nothing, which is what makes
     # it safe to use for proving that the commit check actually fails.
     if: >-
-      always() &&
+      always() && !inputs.mirror &&
       (needs.deploy.result == 'success' || inputs.expected_sha != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -325,3 +330,69 @@ jobs:
             exit 1
           fi
           echo "probe passed: commit matches, inside the time bound, no leak path served"
+
+  # Maintenance, not part of a deployment: it copies every docker.io image the
+  # gate uses into this repository's own GHCR namespace, where pulls are anonymous
+  # and not rate limited by IP, and prints the digest to pin. docker.io rate limits
+  # anonymous pulls by runner IP, and when a runner is over the limit every pull
+  # fails with "authentication required - incorrect username or password" and the
+  # scanner job dies before it starts.
+  #
+  # It lives in this workflow because this is the workflow that can be dispatched
+  # on main; a workflow needs its trigger on the default branch before GitHub will
+  # offer a Run workflow button for it. It has to pull from docker.io once to do
+  # its job, so it can fail for the reason it exists: retrying is cheap, and the
+  # limit is per IP, so another runner may get through.
+  mirror:
+    name: mirror (docker.io to ghcr)
+    if: github.event_name == 'workflow_dispatch' && inputs.mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: semgrep
+            tag: 1.189.0
+            source: docker.io/semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+          - name: trivy
+            tag: 0.77.0
+            source: docker.io/aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          - name: actionlint
+            tag: 1.7.12
+            source: docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          - name: python
+            tag: 3.12-slim
+            source: docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    steps:
+      - name: Log in to GHCR with the run's own token
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" \
+            | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Copy ${{ matrix.name }} into this namespace
+        run: |
+          set -euo pipefail
+          target="ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:${{ matrix.tag }}"
+          docker pull "${{ matrix.source }}"
+          docker tag "${{ matrix.source }}" "$target"
+          pushed="$(docker push "$target" 2>&1)"
+          printf '%s\n' "$pushed"
+          digest="$(printf '%s' "$pushed" | sed -n 's/^digest: \(sha256:[0-9a-f]*\) size:.*/\1/p' | tail -1)"
+          if [ -z "$digest" ]; then
+            echo "::error::could not read the digest out of the push output for ${{ matrix.name }}"
+            exit 1
+          fi
+          pinned="ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}@$digest"
+          echo "::notice::${{ matrix.name }} pins to $pinned"
+          {
+            echo "### ${{ matrix.name }}"
+            echo ""
+            echo '```'
+            echo "$pinned"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
