@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -30,4 +31,11 @@ app.include_router(admin.router)
 
 @app.get("/health", tags=["meta"])
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": __version__}
+    # Coolify injects the commit it built into the container. Without it there is
+    # no way to tell whether the process answering this request is the commit the
+    # gate approved, so it is reported here and never guessed.
+    return {
+        "status": "ok",
+        "version": __version__,
+        "commit": os.environ.get("SOURCE_COMMIT") or "unknown",
+    }
