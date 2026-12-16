@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -303,6 +304,50 @@ def normalise_semgrep(path: Path) -> list[dict]:
     return findings
 
 
+# The OS families trivy names in Result.Type. Used only when trivy leaves
+# Result.Class empty, which is the case that made an unfixable OS package block a
+# run: the policy caps OS packages, and a cap that silently matches nothing is
+# worse than no cap, because it looks like a decision.
+OS_FAMILIES = {
+    "alpine",
+    "amazon",
+    "azurelinux",
+    "cbl-mariner",
+    "chainguard",
+    "debian",
+    "mariner",
+    "minimos",
+    "oracle",
+    "photon",
+    "redhat",
+    "rocky",
+    "suse",
+    "ubuntu",
+    "wolfi",
+}
+
+
+def result_class(result: dict) -> str:
+    """The class trivy gives a result, or the one it meant.
+
+    trivy labels an OS result "os-pkgs" and a language result "lang-pkgs", and the
+    policy caps OS packages because this repository cannot fix them. The label is
+    not always present: an image scanned from a tar can come back with Class empty,
+    and then the cap never fires and an unfixable package blocks the run. So when
+    the label is missing it is inferred from what trivy does say: an OS result
+    names its OS and version at the end of its target, and its Type is the OS
+    family. Anything still unknown stays unknown, and unknown is never capped.
+    """
+    stated = str(result.get("Class") or "").strip().lower()
+    if stated:
+        return stated
+    family = str(result.get("Type") or "").strip().lower()
+    target = str(result.get("Target") or "")
+    if family in OS_FAMILIES or re.search(r"\([a-z0-9.]+ [0-9][^)]*\)$", target):
+        return "os-pkgs"
+    return ""
+
+
 def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
     raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     findings = []
@@ -310,7 +355,7 @@ def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
         target = str(result.get("Target") or "")
         # "os-pkgs" or "lang-pkgs": an OS package is the base image's problem,
         # a language package is this repository's.
-        pkg_class = str(result.get("Class") or "")
+        pkg_class = result_class(result)
         for vuln in result.get("Vulnerabilities") or []:
             fixed = str(vuln.get("FixedVersion") or "").strip()
             findings.append(
@@ -611,6 +656,19 @@ def render(rows: list[dict], policy: dict) -> str:
         "| verdict | tool | rule | where | severity | fingerprint | why |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    classes: dict[str, int] = {}
+    for row in rows:
+        name = str(row.get("class") or "")
+        if name:
+            classes[name] = classes.get(name, 0) + 1
+    if classes:
+        lines.append("")
+        lines.append(
+            "Result classes the scans reported: "
+            + ", ".join(f"`{name}` {count}" for name, count in sorted(classes.items()))
+            + ". The OS-package cap only applies to `os-pkgs`, so this line is how you "
+            "see it matching rather than assuming it does."
+        )
     for row in rows:
         where = f"`{row['path']}`" + (f":{row['line']}" if row["line"] else "")
         lines.append(
