@@ -50,6 +50,28 @@ jobs:
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
 
+      - name: Check the token, the URL and the app before deploying anything
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          # One call that proves the token, the URL and the app id together. A
+          # wrong token therefore costs one failed run instead of a silent skip,
+          # and the body is printed with the token redacted so nothing leaks.
+          body="$(mktemp)"
+          status="$(curl -sS -o "$body" -w '%{http_code}' --max-time 60 \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Accept: application/json" \
+            "$COOLIFY_URL/api/v1/applications/$COOLIFY_APP_UUID" || true)"
+          redacted="$(sed -e "s|$COOLIFY_TOKEN|<redacted>|g" "$body" 2>/dev/null || true)"
+          if [ "$status" != "200" ]; then
+            echo "::error::the Coolify token, URL or app id is not usable: HTTP $status"
+            printf '%s\n' "$redacted"
+            exit 1
+          fi
+          echo "credentials ok: HTTP 200"
+          printf '%s' "$redacted" | jq -r '"application: \(.name // "unknown")  fqdn: \(.fqdn // "none")"'
+
       - name: Ask Coolify to deploy the gated commit
         id: trigger
         env:
