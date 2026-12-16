@@ -394,7 +394,7 @@ jobs:
             -v "$PWD:/repo:ro" \
             -e HOME=/tmp \
             "$ACTIONLINT_IMAGE" \
-            -color=never -format '{{json .}}' \
+            -no-color -format '{{json .}}' \
             > "$RESULTS/actionlint.json" || status=$?
           # actionlint exits 1 when it found problems and 0 when it did not. Any
           # other code is actionlint itself failing, and then there is no report
