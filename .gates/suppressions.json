@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "note": "Each entry names one finding fingerprint and one reason from the policy file, and must carry an expiry no more than suppressions.max_days away. There are no wildcards and no per-file entries: a new finding gets a new fingerprint and is judged on its own. An expired entry stops suppressing by itself.",
+  "entries": [
+    {
+      "fingerprint": "f4003eb4110cbd55",
+      "reason": "test-fixture",
+      "expires": "2027-03-01",
+      "owner": "wasla-demo",
+      "note": "judge harness fixture constant, judge/tests/conftest.py:17"
+    },
+    {
+      "fingerprint": "2a0a72d07fcc7ded",
+      "reason": "test-fixture",
+      "expires": "2027-03-01",
+      "owner": "wasla-demo",
+      "note": "judge harness fixture constant, judge/tests/test_security.py:8"
+    }
+  ]
+}
