@@ -930,11 +930,15 @@ def stage_holdout() -> StageResult:
         ids = sorted(row.scenario_id for row in rows if row.passing)
         document = holdout_baseline_document(ids, git_sha(), utc_now())
         HOLDOUT_BASELINE.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        # Printed so the run's log carries the file: the artifact is the copy to
+        # commit, and the log is the copy a reader can check without downloading it.
+        print(f"GATE baseline: {json.dumps(document, indent=2)}")
         return StageResult(
             "holdout",
             "pass",
             seconds,
-            f"baseline recorded: {len(ids)} scenarios from {git_sha()}",
+            f"baseline recorded: {len(ids)} scenarios from {git_sha()} "
+            f"({render_holdout_counts(classes)})",
             f"{report}\n\n{HOLDOUT_BASELINE.relative_to(ROOT)} is a change to the gate. "
             "Commit it on a branch that carries the gate-change-approved label.",
             details,
