@@ -153,6 +153,7 @@ def test_semgrep_a_broken_scan_is_an_error() -> None:
 def test_trivy_findings_become_findings() -> None:
     raw = json.dumps(
         {
+            "SchemaVersion": 2,
             "Results": [
                 {
                     "Target": "store (debian 12.5)",
@@ -167,7 +168,7 @@ def test_trivy_findings_become_findings() -> None:
                         }
                     ],
                 }
-            ]
+            ],
         }
     )
     findings = parse_trivy(raw)
@@ -180,6 +181,7 @@ def test_trivy_findings_become_findings() -> None:
 def test_trivy_an_unfixed_vulnerability_is_not_what_we_asked_for() -> None:
     raw = json.dumps(
         {
+            "SchemaVersion": 2,
             "Results": [
                 {
                     "Target": "store",
@@ -193,11 +195,15 @@ def test_trivy_an_unfixed_vulnerability_is_not_what_we_asked_for() -> None:
                         }
                     ],
                 }
-            ]
+            ],
         }
     )
     with pytest.raises(ScanError):
         parse_trivy(raw)
+
+
+def test_a_clean_trivy_scan_has_no_results_key_and_that_is_clean() -> None:
+    assert parse_trivy(json.dumps({"SchemaVersion": 2, "ArtifactName": "hello-world:latest"})) == []
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "{}"])

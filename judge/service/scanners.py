@@ -355,8 +355,11 @@ def parse_trivy(raw: str) -> list[Finding]:
     document = _load(raw, "trivy")
     if not isinstance(document, dict):
         raise ScanError("trivy report is not a JSON object")
-    if "Results" not in document:
-        raise ScanError("trivy report has no Results key")
+    # trivy omits Results entirely when there is nothing to report, so an absent
+    # key is a clean scan - but only in a document that is a trivy report at all.
+    # Without SchemaVersion this is a truncated or foreign file, and the stage fails.
+    if "SchemaVersion" not in document:
+        raise ScanError("trivy report has no SchemaVersion; it is not a trivy report")
     findings: list[Finding] = []
     for result in document.get("Results") or []:
         if not isinstance(result, dict):
