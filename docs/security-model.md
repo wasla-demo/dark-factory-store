@@ -38,17 +38,42 @@ see, all stop at the boundary of that job.
 An agent that edits `.github/workflows/gates.yml` in the same pull request can change what the
 check does. This repo makes that loud rather than silent:
 
-- The workflow fails any PR that touches `.gates/` or `.github/workflows/`.
+- The workflow fails any PR that touches `.gates/`, `.github/workflows/` or `CODEOWNERS`.
 - `main` requires the check named `gates`. Delete the job and the required check never reports, so
   the PR stays blocked forever. That fails closed, which is the property you want.
 - But a job *renamed* to `gates` that runs nothing would report success. Nothing in a solo account
   prevents that, because whoever can write the workflow can write the check.
 
-To close it, protect the path, not the file: a repository ruleset on `main` with
-"Require a pull request before merging" and required reviewers for `.github/**` and `.gates/**`.
-That needs a second identity that can review, which means a second free GitHub account added as a
-collaborator, or an organization with a reviewers team. Until then, treat the gate as protection
-against mistakes and shortcuts, not against an adversary.
+### What was added on 2026-12-16, and what each piece is worth
+
+Two things went in. Only one of them is a control GitHub enforces.
+
+1. **`CODEOWNERS`** names `@wasla-demo` as the owner of `.gates/`, `.github/workflows/` and
+   `CODEOWNERS` itself. It is a file, not a control: it does nothing until the branch rule "Require
+   review from Code Owners" is switched on, and that rule is **off**. GitHub never lets an author
+   approve their own pull request, and this repository has exactly one account with write access
+   (Settings > Access: "0 collaborators have access to this repository"), so switching it on today
+   would block every pull request forever, the owner's own included. It stays off until a second
+   identity exists that can approve.
+2. **The workflow scan** (`zizmor` and `actionlint`, both pinned by image digest) reads the workflow
+   files themselves and feeds its findings into the same policy layer as the other scanners. It
+   catches the accidental version of the attack: an unpinned action, a permission grant wider than
+   the job needs, an expression that carries attacker-controlled text into a shell, a workflow that
+   does not parse. It does not catch a deliberate rewrite by someone with write access, because that
+   person can edit the scanner's configuration in the same pull request. It raises the cost of a
+   quiet change; it does not make one impossible.
+
+What would actually close the gap, cheapest first:
+
+| option | what it buys | what it costs |
+| --- | --- | --- |
+| Keep the `gate-change-approved` label as the control | Nothing against a determined author. It is a speed bump that puts the change in the pull request timeline | Already in place, costs nothing, stops accidents |
+| A bot account with write access that approves only when a human tells it to | The same review requirement as a person, with a token instead of a login | The bot's token is a second credential that can write to the repository, so it has to be guarded like one |
+| A second GitHub account added as a collaborator, then turn on "Require review from Code Owners" | The only real human gate: a second identity has to approve every change to the gate | A second account to keep alive, and every gate change waits for it |
+
+The order is deliberate. The label is free and already there. The bot is a credential to protect.
+The second account is the only one that makes the rule mean something, and it is the one that costs
+attention every time the gate changes.
 
 ## Secrets hygiene that is enforced, not just documented
 
