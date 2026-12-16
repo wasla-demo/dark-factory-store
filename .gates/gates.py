@@ -27,6 +27,7 @@ and carries on, because a status feed must never be able to turn a green run red
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,16 +40,27 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from defusedxml import ElementTree as ET
+
 ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = ROOT / ".gates" / "report.json"
+SECRETS_BASELINE_PATH = ROOT / ".gates" / "secrets-baseline.json"
 HOLDOUT_DIR = Path(os.environ.get("HOLDOUT_DIR", ROOT / ".holdout"))
 IMAGE_TAG = "dark-factory-store:gate"
 CONTAINER_NAME = "dark-factory-store-gate"
 DEFAULT_PORT = int(os.environ.get("GATE_PORT", "18080"))
+
+# The coverage floor for the unit stage. The suite measures 96% of app/ today, so
+# 92 leaves about twelve statements of room for a refactor or a Python-version
+# difference, while deleting any one test module still fails the stage.
+COVERAGE_PACKAGE = "app"
+COVERAGE_FLOOR = 92.0
+
+# A container user of "" is Docker's default, and that default is root.
+ROOT_USER_VALUES = {"", "0", "root", "0:0", "root:root", "0:root", "root:0"}
 
 # Live status feed. GATE_WEBHOOK_URL is optional: unset means no event leaves this
 # machine and the run behaves exactly as it did before. Short timeout, no retries,
@@ -203,6 +215,26 @@ def pytest_failing_ids(xml_path: Path) -> list[str]:
     return ids
 
 
+def pytest_skipped_ids(xml_path: Path) -> list[str]:
+    """Ids of the skipped tests, read from the same junit file as the counts."""
+    if not xml_path.exists():
+        return []
+    try:
+        root = ET.parse(xml_path).getroot()
+    except ET.ParseError:
+        return []
+    suites = [root] if root.tag == "testsuite" else list(root)
+    ids: list[str] = []
+    for suite in suites:
+        for case in suite.iter("testcase"):
+            if case.find("skipped") is None:
+                continue
+            path = case.get("file") or case.get("classname") or ""
+            name = case.get("name") or "unknown"
+            ids.append(f"{path}::{name}" if path else name)
+    return ids
+
+
 class StatusFeed:
     """One JSON event per stage start, stage end and final verdict.
 
@@ -299,8 +331,64 @@ ASSIGNMENT = re.compile(
 PLACEHOLDER_HINTS = ("change-me", "changeme", "example", "your-", "xxx", "${", "<", "placeholder")
 
 
+def load_secret_baseline() -> tuple[list[dict], str]:
+    """Triaged findings from .gates/secrets-baseline.json, each with a reason.
+
+    An entry names one exact match: the file, the rule that fired, and a hash of
+    the matched value. A different secret on the same file hashes differently and
+    still fails the stage. Nothing here can be a pattern, so a wildcard path, a
+    malformed hash, a missing reason or a file that is not readable JSON makes the
+    baseline broken, and a broken baseline fails the stage instead of quietly
+    suppressing nothing.
+    """
+    if not SECRETS_BASELINE_PATH.exists():
+        return [], ""
+    try:
+        raw = json.loads(SECRETS_BASELINE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [], f"baseline is not readable JSON: {exc}"
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        return [], "baseline has no entries list"
+    clean: list[dict] = []
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            return [], f"baseline entry {index} is not an object"
+        missing = [
+            key
+            for key in ("file", "rule", "value_sha256_16", "reason")
+            if not str(entry.get(key) or "").strip()
+        ]
+        if missing:
+            return [], f"baseline entry {index} is missing {', '.join(missing)}"
+        digest = str(entry["value_sha256_16"]).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{16}", digest):
+            return [], f"baseline entry {index} has a hash that is not 16 hex characters"
+        path = str(entry["file"]).strip()
+        if any(token in path for token in ("*", "?", "[")):
+            return [], f"baseline entry {index} uses a wildcard in the file path"
+        clean.append({"file": path, "rule": str(entry["rule"]).strip(), "hash": digest})
+    return clean, ""
+
+
+def finding_label(finding: dict) -> str:
+    if finding["line"]:
+        return f"{finding['file']}:{finding['line']}: {finding['rule']}"
+    return f"{finding['file']}: {finding['rule']}"
+
+
 def stage_secrets() -> StageResult:
     started = time.time()
+    baseline, baseline_error = load_secret_baseline()
+    if baseline_error:
+        return StageResult(
+            "secrets",
+            "fail",
+            time.time() - started,
+            "the secrets baseline is broken",
+            baseline_error,
+        )
+
     tracked: list[str] = []
     code, out = run(["git", "ls-files"])
     if code == 0:
@@ -321,7 +409,7 @@ def stage_secrets() -> StageResult:
                 continue
             tracked.append(str(path.relative_to(ROOT)))
 
-    findings: list[str] = []
+    findings: list[dict] = []
     scanned = 0
     for rel in tracked:
         path = ROOT / rel
@@ -334,8 +422,10 @@ def stage_secrets() -> StageResult:
         scanned += 1
         for lineno, line in enumerate(text.splitlines(), start=1):
             for pattern, label in SECRET_PATTERNS:
-                if pattern.search(line):
-                    findings.append(f"{rel}:{lineno}: {label}")
+                for match in pattern.finditer(line):
+                    findings.append(
+                        {"file": rel, "line": lineno, "rule": label, "value": match.group(0)}
+                    )
             match = ASSIGNMENT.search(line)
             if match:
                 value = match.group(1)
@@ -345,35 +435,96 @@ def stage_secrets() -> StageResult:
                     and re.search(r"[A-Za-z]", value)
                     and re.search(r"[0-9]", value)
                 ):
-                    findings.append(f"{rel}:{lineno}: hard-coded credential")
+                    findings.append(
+                        {
+                            "file": rel,
+                            "line": lineno,
+                            "rule": "hard-coded credential",
+                            "value": value,
+                        }
+                    )
 
+    # These two are structural, not secrets: an empty value means no baseline entry
+    # can ever hash-match them, so they cannot be silenced from the baseline file.
     holdout_tracked = [rel for rel in tracked if rel.startswith(".holdout/")]
     if holdout_tracked:
-        findings.append(f"holdout suite is committed: {holdout_tracked[0]}")
+        findings.append(
+            {
+                "file": holdout_tracked[0],
+                "line": 0,
+                "rule": "holdout suite is committed",
+                "value": "",
+            }
+        )
 
     gitignore = ROOT / ".gitignore"
     ignored = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
     if ".holdout" not in ignored:
-        findings.append(".gitignore does not ignore .holdout/")
-
-    seconds = time.time() - started
-    if findings:
-        return StageResult(
-            "secrets",
-            "fail",
-            seconds,
-            f"{len(findings)} finding(s)",
-            "\n".join(findings[:20]),
-            {"files_scanned": scanned, "findings": findings},
+        findings.append(
+            {
+                "file": ".gitignore",
+                "line": 0,
+                "rule": ".gitignore does not ignore .holdout/",
+                "value": "",
+            }
         )
-    return StageResult(
-        "secrets",
-        "pass",
-        seconds,
-        f"{scanned} files scanned, no credentials, holdout not committed",
-        "",
-        {"files_scanned": scanned},
-    )
+
+    remaining: list[str] = []
+    baselined: list[str] = []
+    used: set[int] = set()
+    for finding in findings:
+        digest = (
+            hashlib.sha256(finding["value"].encode()).hexdigest()[:16] if finding["value"] else ""
+        )
+        match_index = None
+        if digest:
+            for index, entry in enumerate(baseline):
+                if (
+                    entry["file"] == finding["file"]
+                    and entry["rule"] == finding["rule"]
+                    and entry["hash"] == digest
+                ):
+                    match_index = index
+                    break
+        if match_index is None:
+            remaining.append(finding_label(finding))
+        else:
+            used.add(match_index)
+            baselined.append(finding_label(finding))
+
+    stale = [
+        f"{entry['file']}: {entry['rule']}"
+        for index, entry in enumerate(baseline)
+        if index not in used
+    ]
+    details = {
+        "files_scanned": scanned,
+        "findings": remaining,
+        "baselined": baselined,
+        "unused_baseline_entries": stale,
+    }
+    seconds = time.time() - started
+
+    if remaining:
+        notes = [f"{len(remaining)} finding(s)"]
+        if baselined:
+            notes.append(f"{len(baselined)} baselined")
+        if stale:
+            notes.append(f"{len(stale)} baseline entry/entries not seen in this tree")
+        output_lines = remaining[:20]
+        if baselined:
+            output_lines += ["", "baselined, not failing the gate:"]
+            output_lines += baselined[:20]
+        return StageResult(
+            "secrets", "fail", seconds, ", ".join(notes), "\n".join(output_lines), details
+        )
+
+    summary = f"{scanned} files scanned, no credentials, holdout not committed"
+    if baselined:
+        summary += f", {len(baselined)} baselined"
+    if stale:
+        summary += f", {len(stale)} baseline entry/entries not seen in this tree"
+    return StageResult("secrets", "pass", seconds, summary, "", details)
 
 
 def stage_lint() -> StageResult:
@@ -416,17 +567,97 @@ def stage_types() -> StageResult:
     )
 
 
+def read_coverage(path: Path) -> tuple[float, str]:
+    """The total percentage from pytest-cov's JSON report, or a reason it is unusable."""
+    if not path.exists():
+        return 0.0, (
+            "pytest-cov wrote no JSON report, so coverage cannot be checked. Install it with\n"
+            "  pip install -r requirements-dev.txt"
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        percent = float(data["totals"]["percent_covered"])
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        return 0.0, f"the coverage report is unreadable: {exc}"
+    return percent, ""
+
+
 def stage_unit() -> StageResult:
     started = time.time()
     xml = Path(tempfile.gettempdir()) / "gate-unit.xml"
+    coverage_json = Path(tempfile.gettempdir()) / "gate-coverage.json"
+    for stale in (xml, coverage_json):
+        stale.unlink(missing_ok=True)
+
     code, out = run(
-        [python(), "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider", f"--junitxml={xml}"]
+        [
+            python(),
+            "-m",
+            "pytest",
+            "tests",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={xml}",
+            f"--cov={COVERAGE_PACKAGE}",
+            "--cov-report=term-missing",
+            f"--cov-report=json:{coverage_json}",
+        ],
+        # Keep coverage's own data file out of the working tree.
+        extra_env={"COVERAGE_FILE": str(Path(tempfile.gettempdir()) / "gate.coverage")},
     )
     seconds = time.time() - started
-    summary = counts_summary(pytest_counts(xml)) or last_summary_line(out)
-    if code == 0:
-        return StageResult("unit", "pass", seconds, summary, output="")
-    return StageResult("unit", "fail", seconds, summary or "visible tests failed", tail(out))
+
+    if "unrecognized arguments" in out and "--cov" in out:
+        return StageResult(
+            "unit",
+            "fail",
+            seconds,
+            "pytest-cov is missing (pip install -r requirements-dev.txt)",
+            tail(out),
+        )
+
+    counts = pytest_counts(xml)
+    summary = counts_summary(counts) or last_summary_line(out)
+    if code != 0:
+        return StageResult("unit", "fail", seconds, summary or "visible tests failed", tail(out))
+
+    # A skipped test is not a pass: it shrinks the suite the gate stands behind,
+    # the same way a skipped acceptance test does in the holdout stage.
+    if counts is not None and counts[3]:
+        skipped = pytest_skipped_ids(xml)
+        return StageResult(
+            "unit",
+            "fail",
+            seconds,
+            f"visible tests were skipped ({summary})",
+            "A skipped test is not a pass. Fix what it needs, or delete it in a commit\n"
+            "that says why.\n" + "\n".join(skipped[:20]),
+            {"skipped": skipped},
+        )
+
+    percent, coverage_error = read_coverage(coverage_json)
+    if coverage_error:
+        return StageResult("unit", "fail", seconds, "coverage was not measured", coverage_error)
+
+    if percent < COVERAGE_FLOOR:
+        return StageResult(
+            "unit",
+            "fail",
+            seconds,
+            f"coverage {percent:.1f}% is below the {COVERAGE_FLOOR:.0f}% floor",
+            tail(out, 30),
+            {"coverage_percent": round(percent, 2), "floor": COVERAGE_FLOOR},
+        )
+
+    return StageResult(
+        "unit",
+        "pass",
+        seconds,
+        f"{summary}, coverage {percent:.1f}% (floor {COVERAGE_FLOOR:.0f}%)",
+        "",
+        {"coverage_percent": round(percent, 2), "floor": COVERAGE_FLOOR},
+    )
 
 
 def stage_holdout() -> StageResult:
@@ -586,6 +817,32 @@ def stage_build() -> StageResult:
     if code != 0:
         return StageResult("build", "fail", time.time() - started, "docker run failed", tail(out))
 
+    # The image must not start as root. Docker's default user is root, and an empty
+    # Config.User is that default, so an empty value is a failure, not a pass.
+    code, user_out = run(
+        ["docker", "inspect", "--format", "{{.Config.User}}", CONTAINER_NAME], timeout=60
+    )
+    container_user = user_out.strip()
+    if code != 0:
+        return StageResult(
+            "build",
+            "fail",
+            time.time() - started,
+            "could not read the container user",
+            tail(user_out),
+        )
+    if container_user in ROOT_USER_VALUES:
+        return StageResult(
+            "build",
+            "fail",
+            time.time() - started,
+            "container runs as root",
+            "The image starts as uid 0 (Dockerfile sets no USER, or sets it to root).\n"
+            "Create a non-root user in the Dockerfile, give it the paths the app writes to,\n"
+            "and set USER before CMD. As root, every bug in the app is a bug with root in the\n"
+            "container's namespaces.",
+        )
+
     base_url = f"http://127.0.0.1:{port}"
     RUNTIME.update(base_url=base_url, admin_token=admin_token, container=CONTAINER_NAME)
 
@@ -596,7 +853,7 @@ def stage_build() -> StageResult:
             "build",
             "pass",
             seconds,
-            f"image built, container up on {port}, /health answered {body}",
+            f"image built, container up on {port} as uid {container_user}, /health answered {body}",
         )
 
     logs_code, logs = run(["docker", "logs", CONTAINER_NAME], timeout=60)
