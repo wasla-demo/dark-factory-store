@@ -42,7 +42,8 @@ reach the process that decides.
 
 ### 4. Verdict boundary
 
-The check run named `external-judge` is written by the judge, with the judge's token. The workflow
+The check run (or commit status) named `external-judge` is written by the judge, with the judge's
+token. The workflow
 has no step that can create it, no permission that would let it (`packages: write` and
 `contents: read`, nothing else), and no way to mark it green. Deleting the judge's check from a pull
 request does not produce a pass either: branch protection requires that name, so a missing check

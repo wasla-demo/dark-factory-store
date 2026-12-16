@@ -344,9 +344,11 @@ class Runner:
             output += (exc.stderr or "") if isinstance(exc.stderr, str) else ""
             output += f"\ntimed out after {budget:.0f}s: {' '.join(cmd)}\n"
             code, detail = 124, f"timed out after {budget:.0f}s"
-        except FileNotFoundError:
-            output = f"command not found: {cmd[0]}\n"
-            code, detail = 127, f"command not found: {cmd[0]}"
+        except (FileNotFoundError, PermissionError) as exc:
+            # No runtime installed, or a binary that is there but not executable.
+            # Either way nothing was pulled and nothing ran.
+            output = f"cannot run {cmd[0]}: {type(exc).__name__}: {exc}\n"
+            code, detail = 127, f"cannot run {cmd[0]}"
         seconds = time.time() - started
         log_path.write_text(output, "utf-8")
         return Step(name, "pass" if code == 0 else "fail", seconds, code, log_path.name, detail)

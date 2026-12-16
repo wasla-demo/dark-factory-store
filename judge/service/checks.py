@@ -5,8 +5,22 @@ of the failing scenarios, and nothing else. Assertion text, expected values and
 log tails stay on the judge's disk: a check summary is visible to anyone who can
 read the pull request, and the suite is private for a reason.
 
-Posting is retried, and a failure to post is reported, never swallowed: a check
+Posting is retried, and a failure to post is reported, never swallowed: a verdict
 that never arrives leaves the pull request blocked, which is the safe direction.
+
+Two ways to write it, because GitHub allows two:
+
+- A **check run** carries a title and a summary, so it can list the failing
+  scenario ids, and it has a re-run button. Only a GitHub App installation token
+  can create one: a personal access token, classic or fine-grained, is answered
+  with "403 You must authenticate via a GitHub App".
+- A **commit status** works with any token that can write to the repository. It
+  carries one line of text, enough for the verdict and the counts, and branch
+  protection can require it by the same context name.
+
+The judge posts a check run when its token can, and falls back to a commit status
+when it cannot, which is what a personal access token gets. Either way the
+context name is the one branch protection requires.
 """
 
 from __future__ import annotations
@@ -81,7 +95,7 @@ def check_output(outcome: Outcome, delivery: Delivery) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
-def post_check(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
+def check_payload(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
     title, summary = check_output(outcome, delivery)
     payload = {
         "name": config.check_name,
@@ -94,8 +108,28 @@ def post_check(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
             "text": f"judge {__version__}: {outcome.reason}",
         },
     }
+    return payload
+
+
+def status_payload(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
+    """One line, which is all a commit status carries."""
+    if outcome.conclusion == "success":
+        counts = outcome.counts or {}
+        description = f"{counts.get('passed', 0)} acceptance scenarios passed"
+    else:
+        description = outcome.reason
+        if outcome.failing_scenarios:
+            description = f"{description}: {', '.join(outcome.failing_scenarios)}"
+    return {
+        "state": "success" if outcome.conclusion == "success" else "failure",
+        "context": config.check_name,
+        "description": description[:140],
+        "target_url": delivery.run_url or None,
+    }
+
+
+def _post(config: Config, url: str, payload: dict) -> dict:
     body = json.dumps(payload).encode("utf-8")
-    url = f"{config.github_api}/repos/{delivery.repo}/check-runs"
     last_error = "no attempt"
     for attempt in range(1, 4):
         request = urllib.request.Request(
@@ -123,3 +157,34 @@ def post_check(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
         if attempt < 3:
             time.sleep(2 * attempt)
     raise CheckError(last_error)
+
+
+def post_check(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
+    """A check run. Needs a GitHub App installation token; a PAT is refused."""
+    return _post(
+        config,
+        f"{config.github_api}/repos/{delivery.repo}/check-runs",
+        check_payload(config, delivery, outcome),
+    )
+
+
+def post_status(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
+    """A commit status. Works with a personal access token."""
+    return _post(
+        config,
+        f"{config.github_api}/repos/{delivery.repo}/statuses/{delivery.sha}",
+        status_payload(config, delivery, outcome),
+    )
+
+
+def post_verdict(config: Config, delivery: Delivery, outcome: Outcome) -> dict:
+    """Check run if the token can, commit status if it cannot. Never both."""
+    try:
+        result = post_check(config, delivery, outcome)
+        return {"kind": "check_run", **result}
+    except CheckError as exc:
+        if "authenticate via a GitHub App" not in str(exc):
+            raise
+        print(f"check run refused ({exc}); falling back to a commit status", flush=True)
+    result = post_status(config, delivery, outcome)
+    return {"kind": "commit_status", **result}

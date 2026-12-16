@@ -38,7 +38,7 @@ Two properties are worth naming before the instructions:
 | what | where it goes | how to get it |
 | --- | --- | --- |
 | The shared secret that signs the webhook | `JUDGE_HMAC_SECRET` in `judge/.env` **and** the repository secret `JUDGE_HMAC_SECRET` | `openssl rand -hex 32`. Same value in both places, nothing else knows it. |
-| A token that may write check runs | `JUDGE_GITHUB_TOKEN` in `judge/.env` | Fine-grained PAT on `dark-factory-store` with **Checks: read and write**. Nothing else is needed: no contents, no pull requests. Or a GitHub App installation token, minted by a command, in `JUDGE_GITHUB_TOKEN_COMMAND`. |
+| A token that may write the verdict | `JUDGE_GITHUB_TOKEN` in `judge/.env`, or `JUDGE_GITHUB_TOKEN_COMMAND` | **A GitHub App installation token** with **Checks: write**, if you want a check run: a title, a summary, the failing scenario ids and a re-run button. GitHub refuses a personal access token here with `403 You must authenticate via a GitHub App`; that is not a bug in this code. With a plain PAT (classic `repo`, or fine-grained with Contents: read and write) the judge posts a **commit status** named `external-judge` instead: one line, same context name, and branch protection can require it. |
 | A token that may read the image | `JUDGE_REGISTRY_TOKEN` (+ `JUDGE_REGISTRY_USER`) in `judge/.env` | Fine-grained PAT with **Packages: read**, or a classic token with `read:packages`. A GHCR package starts private even when its repo is public. Skip it if you set the package to public. |
 | The address of the judge | repository secret `JUDGE_WEBHOOK_URL` | `http://<your-host>:8080/webhook`. If it is not reachable from the internet, put a tunnel or a reverse proxy in front, or run the workflow on a self-hosted runner inside your network. |
 | The private suite, checked out | `JUDGE_HOLDOUT_DIR` (default `/srv/holdout`) | `git clone https://github.com/<owner>/dark-factory-holdout.git /srv/holdout`. The judge never fetches it; a timer keeps it current (step 6). |
@@ -112,8 +112,9 @@ ls /srv/judge/runs/wasla-demo__dark-factory-store/<sha>/
 cat /srv/judge/runs/.../summary.md
 ```
 
-And on GitHub, on that commit: a check run named `external-judge`, with the
-verdict and the ids of the failing scenarios. Assertion text stays on your disk.
+And on GitHub, on that commit: a check run named `external-judge` with the verdict
+and the ids of the failing scenarios (or, with a personal access token, a commit
+status of the same name). Assertion text stays on your disk.
 
 Inspect without reading files:
 
@@ -218,7 +219,7 @@ anything.
 
 | symptom | where to look |
 | --- | --- |
-| check never appears | `docker compose logs judge`; the token needs **Checks: write** on this repo. A missing check blocks the pull request, which is the safe direction. |
+| check never appears | `docker compose logs judge`. `403 ... You must authenticate via a GitHub App` on the check-run call is expected for a PAT; the judge then posts a commit status, which shows on the commit as `external-judge`. If neither appears, the token cannot write to the repo at all. A missing verdict blocks the pull request, which is the safe direction. |
 | `could not pull` | the package is private: set `JUDGE_REGISTRY_TOKEN`. Or the workflow never pushed: look at the `judge-dispatch` run. |
 | `never answered /health` | `logs/04-app.log` has the app's own output; the container log is kept as `logs/04-app.log` and the probe's as `logs/04-health.log` |
 | `the private suite is missing` | `JUDGE_HOLDOUT_DIR` is wrong or the checkout is empty. The judge fails rather than skipping. |

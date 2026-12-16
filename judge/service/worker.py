@@ -38,7 +38,7 @@ class JudgeWorker:
         self.config = config
         self.store = store
         self.runner = runner or Runner(config)
-        self.check_poster = check_poster or checks_module.post_check
+        self.check_poster = check_poster or checks_module.post_verdict
         self._queue: queue.Queue[Delivery] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stopping = threading.Event()

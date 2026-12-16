@@ -106,6 +106,16 @@ def test_no_login_when_no_token_is_configured(config: Config, delivery, tmp_path
     assert not any(call[0] == "login" for call in calls(tmp_path))
 
 
+def test_a_missing_runtime_is_a_failure_not_a_crash(
+    config: Config, delivery, tmp_path: Path
+) -> None:
+    absent = Config(**{**config.__dict__, "runtime": str(tmp_path / "no-such-runtime")})
+    outcome = Runner(absent).run(delivery, tmp_path / "report")
+    assert outcome.conclusion == "failure"
+    assert "could not pull" in outcome.reason
+    assert "the judge itself failed" not in outcome.reason
+
+
 def test_a_failed_pull_is_a_failure(
     config: Config, delivery, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

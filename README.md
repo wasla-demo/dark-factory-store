@@ -27,7 +27,8 @@ pull request
          docker run                    no network, read-only, capped, killed on a timer
          run the private suite         second container, same netns, suite mounted read-only
          write report.json + summary.md
-         POST the check run            external-judge: success or failure
+         POST the verdict              check run, or a commit status with a PAT:
+                                       external-judge: success or failure
 ```
 
 What changed and why it matters:
@@ -35,7 +36,9 @@ What changed and why it matters:
 - **GitHub no longer decides anything.** Its only claim is "I built this commit". There is no test
   step, no suite, no verdict, and no way for a workflow to report success on the check that branch
   protection reads. That check is written by a machine the coding agent does not control.
-- **The verdict is a check run named `external-judge`,** posted by the judge with `checks: write`.
+- **The verdict is a check run named `external-judge`,** posted by the judge with `checks: write`
+  (or a commit status of the same name, which is what a personal access token gets: GitHub refuses
+  a PAT on the check-run endpoint).
   Branch protection requires it (`scripts/protect-main.sh`). A judge that cannot pull, cannot boot,
   cannot reach `/health`, or cannot run the suite posts a failure, so "could not check" never turns
   into "passed".
