@@ -1,6 +1,6 @@
 name: security-gate
 
-# Three scanners, one decision layer.
+# Four scanners, one decision layer.
 #
 # How to read this file:
 #   * Each scanner is its own job, so one scanner's findings cannot hide
@@ -25,6 +25,11 @@ name: security-gate
 #   * trivy is the one scanner that keeps network access, because its
 #     vulnerability database is data that is fetched, not a ruleset that can be
 #     vendored. The run records the database timestamp it used.
+#   * That database is fetched twice per run, once by the dependency scan and
+#     once by the image scan, because each runs in its own container with its
+#     own ephemeral cache: about 250 MB and 30 to 60 seconds each on a cold
+#     cache. It is deliberately not cached across runs, because a cached
+#     database is one the scanner has not verified this run.
 #
 # Pinned versions, resolved 2026-12-16:
 #   actions/checkout            v7.0.1
@@ -53,6 +58,12 @@ env:
   GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
   SEMGREP_IMAGE: semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
   TRIVY_IMAGE: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  # The vulnerability database is fetched data, and it moves: three runs of the
+  # same image against a floating database reported three different CVE sets, so
+  # suppressions could never settle. This is pinned by digest, not by the ":2"
+  # tag. It is the trivy-db build published 2026-12-16T14:03:48Z, served
+  # anonymously from the public ECR mirror of aquasec/trivy-db.
+  TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db@sha256:c0cb1444c1f9f567dd90affaabe9615b542c52d3b4a301b13ad9e82b3b3ca860
   RESULTS: security-results
 
 jobs:
@@ -203,6 +214,7 @@ jobs:
             -v "$PWD:/src:ro" \
             -v "$PWD/$RESULTS:/out" \
             -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
             "$TRIVY_IMAGE" \
             fs /src \
               --scanners vuln,misconfig \
@@ -222,6 +234,7 @@ jobs:
             -v "$PWD:/src:ro" \
             -v "$PWD/$RESULTS:/out" \
             -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
             "$TRIVY_IMAGE" \
             fs /src \
               --scanners vuln,misconfig \
@@ -238,13 +251,79 @@ jobs:
           path: security-results/trivy.*
           if-no-files-found: warn
 
-  # 4. The decision layer. It reads the three scanner outputs, applies the hard
+  # 4. The image itself. `trivy fs` reads the manifest; `trivy image` reads the
+  #    layers that actually ship, so an OS package with a known CVE in the base
+  #    image shows up here and is invisible there. The image is exported to a tar
+  #    and scanned from that tar, so the scanner never needs the docker socket,
+  #    and it is the only other step besides the dependency scan that keeps
+  #    network access, because the vulnerability database is fetched data.
+  image:
+    name: image (trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Build the image and export it
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULTS"
+          docker build -t dark-factory-store:scan .
+          docker save dark-factory-store:scan -o "$RESULTS/image.tar"
+
+      - name: Scan the image layers
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 2g --cpus 2 --pids-limit 256 \
+            -v "$PWD/$RESULTS:/out" \
+            -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
+            "$TRIVY_IMAGE" \
+            image --input /out/image.tar \
+              --scanners vuln \
+              --format json \
+              --output /out/trivy-image.json \
+              --cache-dir /tmp/trivy-cache \
+              --exit-code 0
+
+      - name: Write SARIF for the Security tab
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --memory 2g --cpus 2 --pids-limit 256 \
+            -v "$PWD/$RESULTS:/out" \
+            -e HOME=/tmp \
+            -e TRIVY_DB_REPOSITORY \
+            "$TRIVY_IMAGE" \
+            image --input /out/image.tar \
+              --scanners vuln \
+              --format sarif \
+              --output /out/trivy-image.sarif \
+              --cache-dir /tmp/trivy-cache \
+              --exit-code 0
+
+      - name: Keep the raw output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: scan-image
+          path: security-results/trivy-image.*
+          if-no-files-found: warn
+
+  # 5. The decision layer. It reads the four scanner outputs, applies the hard
   #    rules, the policy thresholds and the suppressions, and exits non-zero only
   #    when something is a block. Warnings are printed as check annotations and
   #    land on the pull request without failing it.
   policy:
     name: policy (pass, warn, block)
-    needs: [secrets, code, deps]
+    needs: [secrets, code, deps, image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -267,6 +346,7 @@ jobs:
             --gitleaks scans/gitleaks.json \
             --semgrep scans/semgrep.json \
             --trivy scans/trivy.json \
+            --trivy-image scans/trivy-image.json \
             --json-report "$RESULTS/policy.json" \
             --summary "$RESULTS/policy.md"
           cat "$RESULTS/policy.md" >> "$GITHUB_STEP_SUMMARY"
@@ -281,12 +361,12 @@ jobs:
             security-results/policy.md
           if-no-files-found: warn
 
-  # 5. Publisher. The only job with write access, and only to security events.
+  # 6. Publisher. The only job with write access, and only to security events.
   #    It runs even when the decision was a block, because that is exactly when
   #    you want to read the findings in the Security tab.
   publish:
     name: publish findings (SARIF)
-    needs: [secrets, code, deps]
+    needs: [secrets, code, deps, image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -323,3 +403,10 @@ jobs:
         with:
           sarif_file: sarif/trivy.sarif
           category: trivy
+
+      - name: Upload image findings
+        if: hashFiles('sarif/trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          sarif_file: sarif/trivy-image.sarif
+          category: trivy-image

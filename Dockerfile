@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# Pinned by digest, not by tag: a tag can be repointed at a different image
+# without a single line of this repository changing.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,8 +8,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Every package, including the transitive ones, comes from the lock file with the
+# hash it was resolved to. --require-hashes makes pip refuse anything that does
+# not match, so a swapped or re-uploaded wheel fails the build instead of
+# installing quietly.
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY app ./app
 
