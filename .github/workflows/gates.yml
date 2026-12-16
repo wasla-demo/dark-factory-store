@@ -28,8 +28,14 @@ name: gates
 #   * a new push to the same branch cancels the run in flight
 #
 # Changing the gate itself needs a human: this workflow fails any pull request
-# that touches .gates/ or .github/workflows/, unless the pull request carries the
-# label `gate-change-approved`, which only someone with write access can add.
+# that touches .gates/, .github/workflows/ or CODEOWNERS, unless the pull request
+# carries the label `gate-change-approved`, which only someone with write access
+# can add.
+#
+# The label is the weaker half of that control and the honest half is written
+# down in docs/security-model.md: a label is a thing the same person can add to
+# their own pull request. CODEOWNERS names the owner of the same three paths, so
+# the day a second account can review, one branch-rule checkbox turns it on.
 
 on:
   pull_request:
@@ -91,7 +97,7 @@ jobs:
           set -euo pipefail
           base="origin/$BASE_REF"
           git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
-          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows)"
+          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows CODEOWNERS)"
           if [ -z "$changed" ]; then
             echo "gate files untouched by this pull request"
             exit 0
