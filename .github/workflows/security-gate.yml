@@ -25,6 +25,11 @@ name: security-gate
 #   * trivy is the one scanner that keeps network access, because its
 #     vulnerability database is data that is fetched, not a ruleset that can be
 #     vendored. The run records the database timestamp it used.
+#   * That database is fetched twice per run, once by the dependency scan and
+#     once by the image scan, because each runs in its own container with its
+#     own ephemeral cache: about 250 MB and 30 to 60 seconds each on a cold
+#     cache. It is deliberately not cached across runs, because a cached
+#     database is one the scanner has not verified this run.
 #
 # Pinned versions, resolved 2026-12-16:
 #   actions/checkout            v7.0.1
