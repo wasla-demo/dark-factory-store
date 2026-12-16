@@ -368,29 +368,40 @@ jobs:
             tag: 3.12-slim
             source: docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     steps:
+      # Every value that comes from the workflow is handed to the shell through
+      # env, never pasted into the script text. A `${{ }}` expansion inside a run
+      # block is a string the shell then executes, and zizmor is right to call that
+      # an injection channel: the actor name is attacker-influenced on a fork.
       - name: Log in to GHCR with the run's own token
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          printf '%s' "${{ secrets.GITHUB_TOKEN }}" \
-            | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
 
-      - name: Copy ${{ matrix.name }} into this namespace
+      - name: Copy the image into this namespace
+        env:
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ matrix.name }}
+          TAG: ${{ matrix.tag }}
+          SOURCE: ${{ matrix.source }}
         run: |
           set -euo pipefail
-          target="ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:${{ matrix.tag }}"
-          docker pull "${{ matrix.source }}"
-          docker tag "${{ matrix.source }}" "$target"
+          target="ghcr.io/$OWNER/$NAME:$TAG"
+          docker pull "$SOURCE"
+          docker tag "$SOURCE" "$target"
           pushed="$(docker push "$target" 2>&1)"
           printf '%s\n' "$pushed"
           digest="$(printf '%s' "$pushed" | sed -n 's/^digest: \(sha256:[0-9a-f]*\) size:.*/\1/p' | tail -1)"
           if [ -z "$digest" ]; then
-            echo "::error::could not read the digest out of the push output for ${{ matrix.name }}"
+            echo "::error::could not read the digest out of the push output for $NAME"
             exit 1
           fi
-          pinned="ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}@$digest"
-          echo "::notice::${{ matrix.name }} pins to $pinned"
+          pinned="ghcr.io/$OWNER/$NAME@$digest"
+          echo "::notice::$NAME pins to $pinned"
           {
-            echo "### ${{ matrix.name }}"
+            echo "### $NAME"
             echo ""
             echo '```'
             echo "$pinned"
