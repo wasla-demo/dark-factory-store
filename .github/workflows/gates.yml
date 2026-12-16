@@ -42,6 +42,16 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
+  # One manual job, and it does one thing: run the private suite against main and
+  # record what passed as .gates/holdout-baseline.json. The file is uploaded as an
+  # artifact, never committed from here, because committing it is a change to the
+  # gate and a change to the gate needs a human and the gate-change-approved label.
+  workflow_dispatch:
+    inputs:
+      record_holdout_baseline:
+        description: "Record what the private suite passes on this branch as the holdout baseline"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -113,7 +123,7 @@ jobs:
           exit 1
 
       - name: Fail closed when the holdout token is missing
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         env:
           HOLDOUT_TOKEN: ${{ secrets.HOLDOUT_TOKEN }}
         run: |
@@ -125,7 +135,7 @@ jobs:
           fi
 
       - name: Check out the private acceptance suite
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           repository: ${{ github.repository_owner }}/dark-factory-holdout
@@ -133,10 +143,11 @@ jobs:
           path: .holdout
 
       - name: Set up docker buildx with the Actions layer cache
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
 
       - name: Run the gate
+        if: github.event_name != 'workflow_dispatch'
         env:
           EVENT_NAME: ${{ github.event_name }}
           GATE_DOCKER_CACHE: ${{ github.event_name == 'pull_request' && 'gha' || '' }}
@@ -154,6 +165,24 @@ jobs:
             echo "push to main: fast stages only, the pull request already ran all six"
             python .gates/gates.py --only secrets,lint,types,unit
           fi
+
+      - name: Record the holdout baseline
+        # The one manual action. It builds the image, boots it, runs the private
+        # suite against it, and writes the scenarios that passed.
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GATE_DOCKER_CACHE: gha
+        run: |
+          set -euo pipefail
+          python .gates/gates.py --only build,holdout --record-holdout-baseline
+
+      - name: Keep the recorded baseline
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: holdout-baseline
+          path: .gates/holdout-baseline.json
+          if-no-files-found: warn
 
       - name: Tear the container down
         if: always()
