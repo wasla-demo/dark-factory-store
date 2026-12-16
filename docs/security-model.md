@@ -26,6 +26,31 @@ Actions secret. Three properties make that different from a token in a file:
 - **Scoped and short.** Read-only on one repository, with an expiry you choose. If it leaks, the
   blast radius is "someone can read my acceptance tests".
 
+#### What "verified" means, and what the gate does with it
+
+Two scanners look for credentials in the history: gitleaks and TruffleHog. They are not
+interchangeable, and the policy treats them differently on purpose.
+
+- **gitleaks matches a pattern.** A regex says "this looks like a GitHub token". It never contacts
+  GitHub, so it cannot tell a live credential from a string in a test fixture. Nothing it reports
+  is verified, and the gate no longer claims otherwise: a gitleaks hit is always `verified: false`.
+- **TruffleHog takes the candidate and asks the provider.** If GitHub answers that the token works,
+  the hit is verified. It is the only thing in this gate that can produce a verified secret.
+
+| what the scan found | verdict | can a suppression remove it? |
+| --- | --- | --- |
+| a secret the provider confirmed is live (TruffleHog, `Verified: true`) | **block**, always | no |
+| a candidate nobody confirmed (any gitleaks hit, any unverified TruffleHog hit) | **warn** by default | yes, with an expiry and a reason |
+| nothing | pass | - |
+
+A repo that would rather stop on every pattern match sets `secrets.unverified_at_most` to `block`
+in `security-policy.json`. That is stricter and noisier. The default is `warn` because an
+unverified hit is a suspicion, and a gate that cries wolf on fixtures gets suppressed wholesale.
+
+The cost of verification is worth stating plainly: TruffleHog sends each candidate credential to
+the provider that issues it, so it is the one scanner here that keeps network access. It mounts the
+checkout read-only and writes nothing.
+
 ### 3. Machine boundary
 
 The gate runs on GitHub's runner, in a fresh container, from a clean checkout of the PR. It does
