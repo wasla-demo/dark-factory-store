@@ -87,6 +87,25 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+
       - name: Scan the history, offline and read-only
         run: |
           set -euo pipefail
@@ -145,6 +164,24 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
 
       - name: Scan with the vendored ruleset, offline and read-only
         run: |
@@ -210,6 +247,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
       - name: Scan dependencies and image configuration
         run: |
           set -euo pipefail
@@ -271,6 +326,24 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
 
       - name: Build the image and export it
         run: |
@@ -341,6 +414,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Log in to Docker Hub when a token is configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Anonymous pulls from docker.io are rate limited by IP, and a shared
+          # GitHub runner IP can be over the limit: the pull then fails with
+          # "authentication required - incorrect username or password" and the
+          # whole job dies before the scanner starts. With a token the pull is
+          # authenticated and the limit is per account, not per IP. Unset, this
+          # step does nothing and the run behaves exactly as before.
+          if [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "no Docker Hub token configured: pulling anonymously"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
 
       - name: Audit the workflows with zizmor
         run: |
