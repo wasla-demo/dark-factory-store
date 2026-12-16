@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The decision layer: turn scanner findings into pass, warn or block.
 
-    python .gates/policy.py --gitleaks gitleaks.json --semgrep semgrep.json \
+    python .gates/policy.py --gitleaks gitleaks.json --trufflehog trufflehog.jsonl \
+        --semgrep semgrep.json \
         --trivy trivy.json --trivy-image trivy-image.json \
         --zizmor zizmor.json --actionlint actionlint.json \
         --json-report policy.json --summary summary.md
@@ -14,9 +15,11 @@ Three outcomes, one per finding and one for the run:
 
 Two rules are hard-coded here and no file can reach them:
 
-    * a verified secret (a rule that only real credentials match: AWS key ids,
-      private key blocks, GitHub and Slack tokens) is always block, and no
-      suppression applies to it;
+    * a verified secret is always block, and no suppression applies to it. Verified
+      means one thing only: a scanner called the provider and the credential
+      answered. TruffleHog is the only scanner here that can do that, so a hit from
+      gitleaks is never called verified, however specific its rule looks. A pattern
+      is a suspicion, not a confirmation;
     * a CRITICAL vulnerability with a fixed version published is always block,
       for the same reason: there is a known fix, so there is no argument.
 
@@ -52,23 +55,6 @@ POLICY_PATH = ROOT / ".gates" / "security-policy.json"
 SUPPRESSIONS_PATH = ROOT / ".gates" / "suppressions.json"
 
 SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
-
-# Verified credentials: the shape of the value is the credential. No policy file
-# and no suppression can downgrade these.
-VERIFIED_SECRET_RULES = {
-    "aws-access-token",
-    "aws-access-key-id",
-    "private-key",
-    "github-pat",
-    "github-fine-grained-pat",
-    "github-oauth",
-    "github-app-token",
-    "slack-access-token",
-    "slack-bot-token",
-    "slack-webhook-url",
-    "gitlab-pat",
-    "stripe-access-token",
-}
 
 # Rule id -> (category, file level). Two scanners that flag the same underlying
 # problem share a category, and a file-level category fingerprints on the file
@@ -171,6 +157,11 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
         raise PolicyError(f"{path.name} needs a non-empty suppressions.reasons list")
     if not isinstance(max_days, int) or max_days <= 0:
         raise PolicyError(f"{path.name} needs suppressions.max_days as a positive integer")
+    secrets_policy = raw.get("secrets") or {}
+    unverified_at_most = str(secrets_policy.get("unverified_at_most", "warn")).lower()
+    if unverified_at_most not in ("block", "warn"):
+        raise PolicyError(f"{path.name}: secrets.unverified_at_most must be block or warn")
+
     lint = raw.get("actionlint") or {}
     lint_map = lint.get("severity")
     if not isinstance(lint_map, dict) or not lint_map:
@@ -199,6 +190,7 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
         "max_days": max_days,
         "actionlint_severity": graded,
         "actionlint_default": lint_default,
+        "unverified_secret_at_most": unverified_at_most,
     }
 
 
@@ -260,7 +252,10 @@ def normalise_gitleaks(path: Path) -> list[dict]:
                 "severity": "high",
                 "message": str(row.get("Description") or "possible credential"),
                 "anchor": hashlib.sha256(secret.encode()).hexdigest()[:16],
-                "verified": rule in VERIFIED_SECRET_RULES,
+                # gitleaks matches a pattern. It never calls a provider, so it
+                # cannot verify anything, and this layer will not pretend it did.
+                "verified": False,
+                "secret": True,
                 "fixable": False,
             }
         )
@@ -494,6 +489,49 @@ def normalise_actionlint(path: Path, policy: dict) -> list[dict]:
     return findings
 
 
+def normalise_trufflehog(path: Path) -> list[dict]:
+    """trufflehog --json: one JSON object per line, verified or not.
+
+    This is the only scanner here that can confirm a credential is live: it takes
+    the candidate and asks the provider. Verified is therefore the only source of
+    a hard block on a secret, and an unverified hit stays a hit that the policy
+    grades, not a silent pass.
+
+    The anchor is the raw matched value, hashed, so the same credential found in
+    another commit or by another detector keeps one identity.
+    """
+    findings = []
+    if not path.exists():
+        return findings
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            continue
+        git = ((row.get("SourceMetadata") or {}).get("Data") or {}).get("Git") or {}
+        raw = str(row.get("Raw") or row.get("RawV2") or row.get("Redacted") or "")
+        detector = str(row.get("DetectorName") or "unknown")
+        verified = bool(row.get("Verified"))
+        findings.append(
+            {
+                "tool": "trufflehog",
+                "rule": "trufflehog/" + detector.lower().replace(" ", "-"),
+                "path": str(git.get("file") or ""),
+                "line": int(git.get("line") or 0),
+                "severity": "high" if verified else "medium",
+                "message": f"{detector} credential"
+                + (" (the provider confirmed it is live)" if verified else " (not verified)"),
+                "anchor": hashlib.sha256(raw.encode()).hexdigest()[:16],
+                "verified": verified,
+                "secret": True,
+                "fixable": False,
+            }
+        )
+    return findings
+
+
 def occurrences(findings: list[dict]) -> dict[int, int]:
     """How many earlier findings in the same file share this one's anchor.
 
@@ -546,6 +584,19 @@ def decide(
             continue
         if suppression:
             finding["why"] = f"suppression expired on {suppression['expires']}"
+
+        # A secret that nobody verified is a candidate, not a proven credential.
+        # The policy file says what a candidate is worth: warn by default, so it is
+        # visible on the pull request without stopping a merge, and block for a
+        # repository that would rather stop.
+        if finding.get("secret"):
+            ceiling = policy["unverified_secret_at_most"]
+            finding["verdict"] = ceiling
+            finding["why"] = (
+                "unverified secret: the pattern matched, no provider confirmed it is live, "
+                f"and this policy grades an unverified hit at {ceiling}"
+            )
+            continue
 
         rank = (
             SEVERITY_ORDER.index(finding["severity"])
@@ -654,6 +705,7 @@ def render(rows: list[dict], policy: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Judge scanner findings against the policy")
     parser.add_argument("--gitleaks", type=Path)
+    parser.add_argument("--trufflehog", type=Path)
     parser.add_argument("--semgrep", type=Path)
     parser.add_argument("--trivy", type=Path)
     parser.add_argument("--trivy-image", type=Path)
@@ -669,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         findings: list[dict] = []
         if args.gitleaks:
             findings += normalise_gitleaks(args.gitleaks)
+        if args.trufflehog:
+            findings += normalise_trufflehog(args.trufflehog)
         if args.semgrep:
             findings += normalise_semgrep(args.semgrep)
         if args.trivy:
