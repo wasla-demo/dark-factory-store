@@ -49,6 +49,11 @@ ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = ROOT / ".gates" / "report.json"
 SECRETS_BASELINE_PATH = ROOT / ".gates" / "secrets-baseline.json"
 HOLDOUT_DIR = Path(os.environ.get("HOLDOUT_DIR", ROOT / ".holdout"))
+# What the acceptance suite passed on main, recorded by a run on main. See the
+# classification section for why it is a committed file and not a cache.
+HOLDOUT_BASELINE = Path(
+    os.environ.get("HOLDOUT_BASELINE", ROOT / ".gates" / "holdout-baseline.json")
+)
 IMAGE_TAG = "dark-factory-store:gate"
 CONTAINER_NAME = "dark-factory-store-gate"
 DEFAULT_PORT = int(os.environ.get("GATE_PORT", "18080"))
@@ -189,32 +194,6 @@ def run_url() -> str | None:
     return None
 
 
-def pytest_failing_ids(xml_path: Path) -> list[str]:
-    """Ids of the failing tests, and nothing else.
-
-    The id is JUnit's own: the test's module path and its name, as in
-    `.holdout.tests.test_acceptance_cart::test_adding_twice_accumulates`. The
-    status feed names what broke, never what it asserted: assertion text and test
-    output stay in the gate log, out of the events and out of the artifact.
-    """
-    if not xml_path.exists():
-        return []
-    try:
-        root = ET.parse(xml_path).getroot()
-    except ET.ParseError:
-        return []
-    suites = [root] if root.tag == "testsuite" else list(root)
-    ids: list[str] = []
-    for suite in suites:
-        for case in suite.iter("testcase"):
-            if case.find("failure") is None and case.find("error") is None:
-                continue
-            path = case.get("file") or case.get("classname") or ""
-            name = case.get("name") or "unknown"
-            ids.append(f"{path}::{name}" if path else name)
-    return ids
-
-
 def pytest_skipped_ids(xml_path: Path) -> list[str]:
     """Ids of the skipped tests, read from the same junit file as the counts."""
     if not xml_path.exists():
@@ -233,6 +212,192 @@ def pytest_skipped_ids(xml_path: Path) -> list[str]:
             name = case.get("name") or "unknown"
             ids.append(f"{path}::{name}" if path else name)
     return ids
+
+
+# ----------------------------------------------------------------- holdout classes
+#
+# The acceptance suite lives in a repository this one cannot read, and that is the
+# point: it is the part of the test nobody can edit to fit their code. So this
+# section never looks at the tests. It reads the JUnit report of one run and
+# answers one question per scenario: was it passing on main, and is it passing now?
+#
+#     PASS_TO_PASS    passed on main, passes now       the change kept it working
+#     REGRESSION      passed on main, fails now        the change broke it
+#     FAIL_TO_PASS    not passing on main, passes now  the change fixed it
+#     STILL_FAILING   not passing on main, fails now   the change did not fix it
+#
+# "Passing on main" comes from .gates/holdout-baseline.json: the ids a run on main
+# recorded, with the commit and the date. It is a committed file, so changing it
+# is a change to the gate and needs the gate-change-approved label. A baseline
+# nobody can widen quietly is the only kind worth having.
+#
+# What a red run may say, and what it may not:
+#
+#     it prints   the scenario id, its class, its outcome, how long it took, and a
+#                 coarse failure kind: assertion, connection, timeout or other
+#     it never    prints the test's source, its docstring, or the text of the
+#                 assertion that failed
+#
+# The id and the coarse kind tell a reviewer which behaviour broke and whether to
+# look at the pull request or at main. The assertion text is the part that would
+# hand the suite to whoever reads the log.
+
+PASS_TO_PASS = "PASS_TO_PASS"
+REGRESSION = "REGRESSION"
+FAIL_TO_PASS = "FAIL_TO_PASS"
+STILL_FAILING = "STILL_FAILING"
+HOLDOUT_ORDER = (REGRESSION, STILL_FAILING, FAIL_TO_PASS, PASS_TO_PASS)
+
+# A closed vocabulary for a failure. The exception class is mapped onto it because
+# a class name can be specific enough to describe the assertion.
+FAILURE_KINDS = (
+    ("assert", "assertion"),
+    ("timeout", "timeout"),
+    ("connect", "connection"),
+    ("http", "connection"),
+)
+
+# Set by --record-holdout-baseline. Off by default: a baseline that updates itself
+# is not a baseline.
+RECORD_BASELINE = False
+
+
+class HoldoutBaselineError(Exception):
+    """The baseline file exists and cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class HoldoutScenario:
+    scenario_id: str
+    outcome: str  # passed | failed | error | skipped
+    seconds: float = 0.0
+    kind: str = ""  # assertion | connection | timeout | other, on failures only
+
+    @property
+    def passing(self) -> bool:
+        return self.outcome == "passed"
+
+
+def failure_kind(exc_type: str) -> str:
+    lowered = (exc_type or "").lower()
+    for needle, kind in FAILURE_KINDS:
+        if needle in lowered:
+            return kind
+    return "other"
+
+
+# pytest's junit writer often leaves the type attribute off a failure, so the
+# exception class has to come out of the traceback. It is read and thrown away:
+# only the word this function returns ever leaves this module.
+EXC_LINE = re.compile(r"^\s*E\s+([A-Za-z_][\w.]*)(?::|$)")
+
+
+def failure_kind_of(element) -> str:
+    exc_type = element.get("type") or ""
+    if not exc_type:
+        for line in (element.text or "").splitlines():
+            match = EXC_LINE.match(line)
+            if match:
+                exc_type = match.group(1)
+                break
+    return failure_kind(exc_type)
+
+
+def read_holdout_scenarios(xml_path: Path) -> list[HoldoutScenario]:
+    """One row per scenario, from pytest's junit file. Ids and outcomes only."""
+    if not xml_path.exists():
+        return []
+    try:
+        root = ET.parse(xml_path).getroot()
+    except ET.ParseError:
+        return []
+    suites = [root] if root.tag == "testsuite" else list(root)
+    rows: list[HoldoutScenario] = []
+    for suite in suites:
+        for case in suite.iter("testcase"):
+            path = case.get("file") or case.get("classname") or ""
+            name = case.get("name") or "unknown"
+            scenario_id = f"{path}::{name}" if path else name
+            outcome = "passed"
+            kind = ""
+            failure = case.find("failure")
+            error = case.find("error")
+            if failure is not None:
+                outcome = "failed"
+                kind = failure_kind_of(failure)
+            elif error is not None:
+                outcome = "error"
+                kind = failure_kind_of(error)
+            elif case.find("skipped") is not None:
+                outcome = "skipped"
+            try:
+                seconds = float(case.get("time") or 0.0)
+            except ValueError:
+                seconds = 0.0
+            rows.append(HoldoutScenario(scenario_id, outcome, seconds, kind))
+    return rows
+
+
+def load_holdout_baseline(path: Path) -> tuple[set[str], dict]:
+    """The ids that passed on main, and the record that says when that was."""
+    if not path.exists():
+        return set(), {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HoldoutBaselineError(f"{path.name} is not valid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HoldoutBaselineError(f"{path.name} must be a JSON object")
+    scenarios = payload.get("scenarios")
+    if not isinstance(scenarios, list) or not all(isinstance(item, str) for item in scenarios):
+        raise HoldoutBaselineError(f"{path.name}: scenarios must be a list of strings")
+    return set(scenarios), payload
+
+
+def classify_holdout(
+    rows: list[HoldoutScenario], baseline: set[str]
+) -> dict[str, list[HoldoutScenario]]:
+    classes: dict[str, list[HoldoutScenario]] = {name: [] for name in HOLDOUT_ORDER}
+    for row in rows:
+        if row.passing:
+            name = PASS_TO_PASS if row.scenario_id in baseline else FAIL_TO_PASS
+        else:
+            # A skip is not a pass, here as everywhere else in this gate.
+            name = REGRESSION if row.scenario_id in baseline else STILL_FAILING
+        classes[name].append(row)
+    return classes
+
+
+def render_holdout_counts(classes: dict[str, list[HoldoutScenario]]) -> str:
+    parts = [f"{len(classes[name])} {name.lower()}" for name in HOLDOUT_ORDER if classes[name]]
+    return ", ".join(parts) or "no scenarios"
+
+
+def render_holdout(classes: dict[str, list[HoldoutScenario]]) -> str:
+    """The classification as text, and nothing the suite did not classify.
+
+    Every row here is built from an id, an outcome and a duration. No assertion
+    text, no test source, no docstring: see the section comment.
+    """
+    lines = [render_holdout_counts(classes)]
+    for name in (REGRESSION, STILL_FAILING, FAIL_TO_PASS):
+        for row in sorted(classes[name], key=lambda item: item.scenario_id):
+            detail = row.outcome if not row.kind else f"{row.outcome} ({row.kind})"
+            lines.append(f"  {name:<13} {row.scenario_id}  {detail} in {row.seconds:.1f}s")
+    return "\n".join(lines)
+
+
+def holdout_baseline_document(ids: list[str], commit: str, recorded_at: str) -> dict:
+    return {
+        "note": (
+            "Scenario ids that passed on main, recorded by a run on main. The holdout stage "
+            "reads this to tell a regression from a scenario that never passed. Changing it is "
+            "a change to the gate: it needs the gate-change-approved label."
+        ),
+        "recorded_at": recorded_at,
+        "recorded_commit": commit,
+        "scenarios": sorted(ids),
+    }
 
 
 class StatusFeed:
@@ -694,6 +859,7 @@ def stage_holdout() -> StageResult:
         )
 
     xml = Path(tempfile.gettempdir()) / "gate-holdout.xml"
+    xml.unlink(missing_ok=True)
     code, out = run(
         [
             python(),
@@ -717,23 +883,90 @@ def stage_holdout() -> StageResult:
     seconds = time.time() - started
     counts = pytest_counts(xml)
     summary = counts_summary(counts) or last_summary_line(out)
+
+    rows = read_holdout_scenarios(xml)
+    try:
+        baseline, baseline_meta = load_holdout_baseline(HOLDOUT_BASELINE)
+    except HoldoutBaselineError as exc:
+        return StageResult(
+            "holdout",
+            "fail",
+            seconds,
+            "the holdout baseline cannot be read",
+            f"{exc}\nA baseline that cannot be read would turn every scenario into a guess.",
+        )
+    classes = classify_holdout(rows, baseline)
+    regressions = [row.scenario_id for row in classes[REGRESSION]]
+    report = render_holdout(classes)
+    if not baseline:
+        report += (
+            "\n  no baseline recorded yet: every scenario is being read as one that has not "
+            "passed on main.\n  Record it from a green run on main with "
+            "`python .gates/gates.py --only holdout --record-holdout-baseline`."
+        )
+    details = {
+        # The status feed names the scenarios that matter most first: the ones this
+        # change broke, then the ones it left broken.
+        "failing_scenarios": regressions + [row.scenario_id for row in classes[STILL_FAILING]],
+        "holdout": {
+            "baseline_commit": baseline_meta.get("recorded_commit"),
+            "baseline_size": len(baseline),
+            "classes": {name: len(classes[name]) for name in HOLDOUT_ORDER},
+            "regressions": regressions,
+            "fail_to_pass": [row.scenario_id for row in classes[FAIL_TO_PASS]],
+        },
+    }
+
+    if RECORD_BASELINE:
+        if code != 0 or (counts is not None and counts[3]):
+            return StageResult(
+                "holdout",
+                "fail",
+                seconds,
+                "the baseline was not recorded: this run is not green",
+                report,
+                details,
+            )
+        ids = sorted(row.scenario_id for row in rows if row.passing)
+        document = holdout_baseline_document(ids, git_sha(), utc_now())
+        HOLDOUT_BASELINE.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        # Printed so the run's log carries the file: the artifact is the copy to
+        # commit, and the log is the copy a reader can check without downloading it.
+        print(f"GATE baseline: {json.dumps(document, indent=2)}")
+        return StageResult(
+            "holdout",
+            "pass",
+            seconds,
+            f"baseline recorded: {len(ids)} scenarios from {git_sha()} "
+            f"({render_holdout_counts(classes)})",
+            f"{report}\n\n{HOLDOUT_BASELINE.relative_to(ROOT)} is a change to the gate. "
+            "Commit it on a branch that carries the gate-change-approved label.",
+            details,
+        )
+
     if counts is not None and counts[3] and code == 0:
         return StageResult(
             "holdout",
             "fail",
             seconds,
             f"acceptance tests were skipped ({summary})",
-            "A skipped acceptance test is not a pass.",
+            "A skipped acceptance test is not a pass.\n\n" + report,
+            details,
         )
-    if code == 0:
-        return StageResult("holdout", "pass", seconds, f"{summary} against {base_url}")
+    if code != 0:
+        headline = (
+            f"{len(regressions)} regression(s): behaviour that passed on main fails now"
+            if regressions
+            else f"{summary or 'acceptance suite failed'} against {base_url}"
+        )
+        return StageResult("holdout", "fail", seconds, headline, report, details)
     return StageResult(
         "holdout",
-        "fail",
+        "pass",
         seconds,
-        f"{summary or 'acceptance suite failed'} against {base_url}",
-        tail(out, 60),
-        {"failing_scenarios": pytest_failing_ids(xml)},
+        f"{summary} against {base_url} ({render_holdout_counts(classes)})",
+        "",
+        details,
     )
 
 
@@ -900,11 +1133,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list", action="store_true", help="list stage names and exit")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument(
+        "--record-holdout-baseline",
+        action="store_true",
+        help="after a green holdout run, write .gates/holdout-baseline.json and stop",
+    )
+    parser.add_argument(
         "--base-url",
         help="run the black-box acceptance suite against an instance that is already running, "
         "instead of the container the build stage starts",
     )
     args = parser.parse_args(argv)
+
+    if args.record_holdout_baseline:
+        global RECORD_BASELINE
+        RECORD_BASELINE = True
+        if not args.only:
+            args.only = "holdout"
 
     if args.list:
         print("\n".join(ORDER))

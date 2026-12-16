@@ -1,0 +1,6 @@
+{
+  "note": "Scenario ids that passed on main, recorded by a run on main. The holdout stage reads this to tell a regression from a scenario that never passed. Changing it is a change to the gate: it needs the gate-change-approved label.",
+  "recorded_at": null,
+  "recorded_commit": null,
+  "scenarios": []
+}
