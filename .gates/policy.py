@@ -81,11 +81,25 @@ class PolicyError(Exception):
 def fingerprint(category: str, path: str, anchor: str) -> str:
     """A stable identity for one finding.
 
-    It contains no line number for anything file-level, and for a secret the
-    anchor is a hash of the secret value, so the same secret keeps its identity
-    even when it moves down a file.
+    The anchor is never a line number when the scanner gave us text: it is a hash
+    of the matched source text, of the secret value, or of the package name. So
+    adding a line above a finding does not change its identity and does not
+    silently un-suppress it. The line number is only the fallback for a scanner
+    that reported no matched text at all.
+
+    The price: two findings that match byte-identical text in the same file
+    collapse into one row. That is the same problem stated twice, and it is the
+    only way to keep identity stable when lines move.
     """
     return hashlib.sha256(f"{category}|{path}|{anchor}".encode()).hexdigest()[:16]
+
+
+def text_anchor(text: str) -> str:
+    """A line-number-free identity for the source text a scanner matched."""
+    collapsed = " ".join(str(text or "").split())
+    if not collapsed:
+        return ""
+    return hashlib.sha256(collapsed.encode()).hexdigest()[:16]
 
 
 def classify(rule_id: str) -> tuple[str, bool]:
@@ -199,7 +213,7 @@ def normalise_semgrep(path: Path) -> list[dict]:
                 "line": int(((row.get("start") or {}).get("line")) or 0),
                 "severity": severity,
                 "message": str(extra.get("message") or "").splitlines()[0][:200],
-                "anchor": "",
+                "anchor": text_anchor(str(extra.get("lines") or "")),
                 "verified": False,
                 "fixable": False,
             }
@@ -230,6 +244,12 @@ def normalise_trivy(path: Path) -> list[dict]:
             )
         for misconfig in result.get("Misconfigurations") or []:
             cause = misconfig.get("CauseMetadata") or {}
+            cause_lines = (cause.get("Code") or {}).get("Lines") or []
+            cause_text = " ".join(
+                str(line.get("Content") or "")
+                for line in cause_lines
+                if isinstance(line, dict) and line.get("IsCause", True)
+            )
             findings.append(
                 {
                     "tool": "trivy",
@@ -238,7 +258,7 @@ def normalise_trivy(path: Path) -> list[dict]:
                     "line": int(cause.get("StartLine") or 0),
                     "severity": str(misconfig.get("Severity") or "UNKNOWN").lower(),
                     "message": str(misconfig.get("Title") or ""),
-                    "anchor": "",
+                    "anchor": text_anchor(cause_text),
                     "verified": False,
                     "fixable": False,
                 }
