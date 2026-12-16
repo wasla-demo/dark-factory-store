@@ -176,12 +176,34 @@ def load_policy(path: Path = POLICY_PATH) -> dict:
         raise PolicyError(
             f"{path.name} needs suppressions.max_days as a positive integer"
         )
+    lint = raw.get("actionlint") or {}
+    lint_map = lint.get("severity")
+    if not isinstance(lint_map, dict) or not lint_map:
+        raise PolicyError(
+            f"{path.name} needs actionlint.severity, a non-empty map of error kind to severity"
+        )
+    graded = {}
+    for kind, severity in lint_map.items():
+        value = str(severity).lower()
+        if value not in SEVERITY_ORDER:
+            raise PolicyError(
+                f"{path.name}: actionlint.severity[{kind}] is {severity!r}, "
+                f"which is not one of {', '.join(SEVERITY_ORDER)}"
+            )
+        graded[str(kind)] = value
+    lint_default = str(lint.get("default", "medium")).lower()
+    if lint_default not in SEVERITY_ORDER:
+        raise PolicyError(
+            f"{path.name}: actionlint.default must be one of {', '.join(SEVERITY_ORDER)}"
+        )
     return {
         "block_at": block_at,
         "warn_at": warn_at,
         "os_packages_at_most": os_cap,
         "reasons": reasons,
         "max_days": max_days,
+        "actionlint_severity": graded,
+        "actionlint_default": lint_default,
     }
 
 
@@ -345,28 +367,9 @@ ZIZMOR_SEVERITY = {
     "high": "high",
 }
 
-# actionlint grades nothing: every error is an error. This is the gate's reading
-# of what each kind of error is worth. A workflow that does not parse, an
-# expression that cannot be evaluated, or a credential rule that is broken is a
-# block, because the workflow is not doing what it says. Everything else is a
-# warn, so it is visible on the pull request without stopping the merge.
-ACTIONLINT_SEVERITY = {
-    "syntax-check": "high",
-    "expression": "high",
-    "credentials": "high",
-    "action": "medium",
-    "workflow-call": "medium",
-    "job-needs": "medium",
-    "matrix": "medium",
-    "events": "medium",
-    "env-var": "medium",
-    "id": "medium",
-    "glob": "medium",
-    "runner-label": "medium",
-    "shellcheck": "low",
-    "pyflakes": "low",
-    "deprecated-commands": "low",
-}
+# actionlint grades nothing: every error is an error. How each kind of error is
+# graded therefore lives in .gates/security-policy.json under "actionlint", so it
+# can be tuned the same way a threshold is, without touching this file.
 
 
 def zizmor_location(row: dict) -> dict:
@@ -425,12 +428,13 @@ def normalise_zizmor(path: Path) -> list[dict]:
     return findings
 
 
-def normalise_actionlint(path: Path) -> list[dict]:
+def normalise_actionlint(path: Path, policy: dict) -> list[dict]:
     """actionlint -format '{{json .}}': the workflow files parsed and checked.
 
-    actionlint reports no severity, so the table above decides what each kind of
-    error is worth. The anchor is the source line the error points at, read from
-    the tree, so moving the workflow around does not change the fingerprint.
+    actionlint reports no severity, so the table in the policy file decides what
+    each kind of error is worth. The anchor is the source line the error points
+    at, read from the tree, so moving the workflow around does not change the
+    fingerprint.
     """
     rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
     findings = []
@@ -444,7 +448,9 @@ def normalise_actionlint(path: Path) -> list[dict]:
                 "rule": f"actionlint/{kind}",
                 "path": path_text,
                 "line": line,
-                "severity": ACTIONLINT_SEVERITY.get(kind, "medium"),
+                "severity": policy["actionlint_severity"].get(
+                    kind, policy["actionlint_default"]
+                ),
                 "message": str(row.get("message") or "").splitlines()[0][:200],
                 "anchor": source_anchor(path_text, line, line)
                 or text_anchor(str(row.get("snippet") or "")),
@@ -643,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.zizmor:
             findings += normalise_zizmor(args.zizmor)
         if args.actionlint:
-            findings += normalise_actionlint(args.actionlint)
+            findings += normalise_actionlint(args.actionlint, policy)
         rows = collapse(decide(findings, policy, suppressions, date.today()))
     except PolicyError as exc:
         print(f"::error::policy layer cannot decide: {exc}")
