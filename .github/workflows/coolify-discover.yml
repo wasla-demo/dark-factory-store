@@ -64,7 +64,7 @@ jobs:
           wanted = [
               "uuid", "name", "description", "fqdn",
               "project_uuid", "environment_name", "environment_uuid",
-              "server_uuid", "destination_uuid", "destination_id",
+              "environment_id", "server_uuid", "destination_uuid", "destination_id",
               "build_pack", "ports_exposes", "ports_mappings",
               "docker_registry_image_name", "docker_registry_image_tag",
               "dockerfile_location", "image", "git_repository", "git_branch",
@@ -74,6 +74,10 @@ jobs:
           for key in wanted:
               if key in data:
                   print(f"- `{key}` = {data[key]!r}")
+          destination = data.get("destination")
+          if isinstance(destination, dict):
+              print(f"- `destination` = uuid {destination.get('uuid')!r}, "
+                    f"name {destination.get('name')!r}, network {destination.get('network')!r}")
           print()
           envs = data.get("environment_variables") or []
           print(f"environment_variables: {len(envs)} entries")
@@ -145,4 +149,39 @@ jobs:
               print(f"- server `{server.get('name')}` uuid `{server.get('uuid')}` ip `{server.get('ip')}`")
               for destination in server.get("destinations") or []:
                   print(f"    - destination `{destination.get('name')}` uuid `{destination.get('uuid')}` network `{destination.get('network')}`")
+          PY
+
+      - name: Read the environments in each project
+        # The application payload names its environment by numeric id, not by
+        # name and not by uuid, and the create call needs one of those two. The
+        # environments endpoint is the only place that id is mapped to a name
+        # and a uuid, so every project's environments are read here and the
+        # caller matches the id it saw on the application.
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import urllib.request
+
+          url = os.environ["COOLIFY_URL"].rstrip("/")
+          token = os.environ["COOLIFY_TOKEN"]
+          data = json.loads(pathlib.Path("projects.json").read_text())
+          projects = data if isinstance(data, list) else data.get("data") or []
+          for project in projects:
+              uuid = project.get("uuid")
+              request = urllib.request.Request(
+                  f"{url}/api/v1/projects/{uuid}/environments",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  payload = json.load(response)
+              envs = payload if isinstance(payload, list) else payload.get("data") or []
+              print(f"- project `{project.get('name')}` uuid `{uuid}`: {len(envs)} environment(s)")
+              for env in envs:
+                  print(f"    - id {env.get('id')!r} name `{env.get('name')}` uuid `{env.get('uuid')}`")
           PY
