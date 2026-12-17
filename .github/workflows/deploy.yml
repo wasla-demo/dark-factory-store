@@ -121,8 +121,25 @@ jobs:
             --tag "$image:$tag" \
             --file Dockerfile \
             . > /dev/null
-          digest="$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' \
-            | python -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
+          # The registry can answer "not found" for a manifest it accepted a
+          # moment ago, so the read is retried a bounded number of times. This is
+          # not a way past a real failure: after the last attempt the job fails
+          # with the registry's own words, as before.
+          digest=""
+          for attempt in 1 2 3 4 5; do
+            if digest="$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' \
+              | python -c 'import json,sys; print(json.load(sys.stdin)["digest"])' 2>/dev/null)"; then
+              break
+            fi
+            digest=""
+            echo "attempt $attempt: the registry did not answer with the manifest yet, retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
+          if [ -z "$digest" ]; then
+            echo "::error::the registry never returned a manifest for $image:$tag after 5 attempts. This is the registry's answer, not a gate result."
+            docker buildx imagetools inspect "$image:$tag" || true
+            exit 1
+          fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "pinned=$image@$digest" >> "$GITHUB_OUTPUT"
           echo "built $image:$tag as $digest"
