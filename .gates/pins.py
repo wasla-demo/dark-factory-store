@@ -19,15 +19,25 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import json
+import re
+import ssl
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PIN_FILE = ROOT / ".gates" / "pins.json"
-ECR_TOKEN_URL = "https://public.ecr.aws/token/"
+# The gate talks to exactly two registries, and it reaches them by host from
+# this list. A pin's `image` field chooses which one; nothing else is reachable,
+# whatever the pin file says, and the request is built here rather than handed
+# to urllib as a whole URL.
+ECR_PUBLIC_HOST = "public.ecr.aws"
+DOCKER_HUB_HOST = "hub.docker.com"
+ALLOWED_HOSTS = frozenset({ECR_PUBLIC_HOST, DOCKER_HUB_HOST})
+REPOSITORY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
+TAG_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+PATH_PATTERN = re.compile(r"^/[A-Za-z0-9._~%:/@!$&'()*+,;=?-]{1,512}$")
 MANIFEST_ACCEPT = (
     "application/vnd.oci.image.index.v1+json,"
     "application/vnd.docker.distribution.manifest.list.v2+json,"
@@ -89,14 +99,60 @@ def check(payload: dict, today: dt.date | None = None) -> list[str]:
     return problems
 
 
-def _get(url: str, headers: dict[str, str] | None = None) -> bytes:
-    request = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return response.read()
+def _checked_host(host: str) -> str:
+    """The host, if it is one of the two registries this gate is allowed to reach."""
+    if host not in ALLOWED_HOSTS:
+        raise PinError(
+            f"{host!r}: not a registry this gate talks to "
+            f"(allowed: {', '.join(sorted(ALLOWED_HOSTS))})"
+        )
+    return host
+
+
+def _checked_repository(repository: str) -> str:
+    """The repository path, if it is only the characters a registry path uses."""
+    if not REPOSITORY_PATTERN.match(repository):
+        raise PinError(f"{repository!r}: not a repository name a registry would serve")
+    return repository
+
+
+def _checked_tag(tag: str) -> str:
+    if not TAG_PATTERN.match(tag):
+        raise PinError(f"{tag!r}: not a tag a registry would serve")
+    return tag
+
+
+def _get(host: str, path: str, headers: dict[str, str] | None = None) -> bytes:
+    """One GET against an allowlisted host and a path built from checked parts.
+
+    The connection is made here, over TLS, to a host that came out of
+    ALLOWED_HOSTS: the pin file can pick a registry, it cannot pick a URL.
+    Redirects are not followed either, so an answer cannot send this somewhere
+    else after the checks have run.
+    """
+    host = _checked_host(host)
+    if not PATH_PATTERN.match(path) or ".." in path:
+        raise PinError(f"{host}{path}: not a path this gate sends")
+    connection = http.client.HTTPSConnection(
+        host, 443, timeout=60, context=ssl.create_default_context()
+    )
+    try:
+        connection.request("GET", path, headers=headers or {})
+        response = connection.getresponse()
+        body = response.read()
+        status = response.status
+    finally:
+        connection.close()
+    if status != 200:
+        raise PinError(f"https://{host}{path} answered {status}")
+    return body
 
 
 def _ecr_public_token(repository: str) -> str:
-    body = _get(f"{ECR_TOKEN_URL}?service=public.ecr.aws&scope=repository:{repository}:pull")
+    repository = _checked_repository(repository)
+    body = _get(
+        ECR_PUBLIC_HOST, f"/token/?service=public.ecr.aws&scope=repository:{repository}:pull"
+    )
     try:
         return str(json.loads(body)["token"])
     except (json.JSONDecodeError, KeyError) as exc:
@@ -110,14 +166,23 @@ def resolve(pin: dict) -> str:
     tag = str(pin.get("tag", "latest"))
     if registry == "ecr-public":
         host, _, repository = image.partition("/")
+        if host != ECR_PUBLIC_HOST:
+            raise PinError(f"{image!r}: registry ecr-public, but the image names {host!r}")
+        repository = _checked_repository(repository)
+        tag = _checked_tag(tag)
         token = _ecr_public_token(repository)
-        url = f"https://{host}/v2/{repository}/manifests/{tag}"
-        body = _get(url, {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT})
+        body = _get(
+            ECR_PUBLIC_HOST,
+            f"/v2/{repository}/manifests/{tag}",
+            {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT},
+        )
         # The digest of a manifest is the sha256 of its own bytes.
         return "sha256:" + hashlib.sha256(body).hexdigest()
     if registry == "docker-hub":
         repository = image.split("/", 1)[1] if "/" in image else image
-        body = _get(f"https://hub.docker.com/v2/repositories/{repository}/tags/{tag}")
+        repository = _checked_repository(repository)
+        tag = _checked_tag(tag)
+        body = _get(DOCKER_HUB_HOST, f"/v2/repositories/{repository}/tags/{tag}")
         try:
             return str(json.loads(body)["digest"])
         except (json.JSONDecodeError, KeyError) as exc:
@@ -196,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"expires {updated['expires_on']}"
             )
             return 0
-    except (PinError, urllib.error.URLError) as exc:
+    except (PinError, OSError, http.client.HTTPException) as exc:
         print(f"PIN error: {exc}", file=sys.stderr)
         return 1
     return 2
