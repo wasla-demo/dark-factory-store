@@ -79,6 +79,9 @@ jobs:
       contents: read
       packages: write
       id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      pinned: ${{ steps.build.outputs.pinned }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -233,6 +236,206 @@ jobs:
             echo "Commit $COMMIT, signed keyless by this workflow and verified against"
             echo "the identity above. The deploy job does not use it yet."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-digest:
+    name: deploy (digest)
+    # The image attest just vouched for, running as its own resource beside the
+    # git-based application. It has no domain of its own beyond the generated
+    # address, and the git-based application keeps the real domain, so this is
+    # proven without putting the live site at risk: if the digest resource does
+    # not come up healthy, this job fails and the site is still served by the
+    # other one. Nothing here touches a domain or the existing application.
+    #
+    # What Coolify actually accepted, in its own words: the digest marker goes on
+    # the image name and the bare 64 hex characters go in the tag, because the
+    # tag field rejects a sha256: value outright.
+    needs: attest
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check the target is configured
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          IMAGE_DIGEST: ${{ needs.attest.outputs.digest }}
+          APP_NAME: dark-factory-store-digest
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in COOLIFY_URL COOLIFY_TOKEN IMAGE_DIGEST APP_NAME; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is empty, so nothing was deployed"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          case "$IMAGE_DIGEST" in
+            sha256:*) ;;
+            *) echo "::error::the attest job did not produce a sha256: digest"; exit 1 ;;
+          esac
+          hex="${IMAGE_DIGEST#sha256:}"
+          if [ "${#hex}" -ne 64 ]; then
+            echo "::error::the digest is ${#hex} characters, not 64"
+            exit 1
+          fi
+
+      - name: Point the digest resource at this digest
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          IMAGE_DIGEST: ${{ needs.attest.outputs.digest }}
+          APP_NAME: dark-factory-store-digest
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          owner="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          name="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$owner/$name@sha256"
+          hex="${IMAGE_DIGEST#sha256:}"
+          curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/applications" -o apps.json
+          uuid="$(python - "$APP_NAME" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          wanted = sys.argv[1]
+          data = json.loads(pathlib.Path("apps.json").read_text())
+          apps = data if isinstance(data, list) else data.get("data") or []
+          matches = [app.get("uuid") for app in apps if app.get("name") == wanted]
+          if len(matches) == 1:
+              print(matches[0])
+          elif len(matches) > 1:
+              print("::error::more than one application is named " + wanted, file=sys.stderr)
+          PY
+          )"
+          if [ -z "$uuid" ]; then
+            echo "::error::no application named $APP_NAME exists, so there is nothing to deploy the digest to"
+            exit 1
+          fi
+          echo "application: $uuid"
+          body="$(python - "$image" "$hex" <<'PY'
+          import json
+          import sys
+
+          print(json.dumps({
+              "docker_registry_image_name": sys.argv[1],
+              "docker_registry_image_tag": sys.argv[2],
+          }))
+          PY
+          )"
+          status="$(printf '%s' "$body" | curl -sS -o patch.json -w '%{http_code}' \
+            -X PATCH -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Content-Type: application/json" -H "Accept: application/json" \
+            --data-binary @- "$url/api/v1/applications/$uuid")"
+          echo "patch: HTTP $status"
+          if [ "$status" != "200" ] && [ "$status" != "201" ]; then
+            echo "::error::Coolify refused the image update with $status"
+            head -c 600 patch.json || true
+            exit 1
+          fi
+          curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/applications/$uuid" -o app.json
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          data = json.loads(pathlib.Path("app.json").read_text())
+          print(f"image name field: {data.get('docker_registry_image_name')!r}")
+          print(f"image tag field:  {data.get('docker_registry_image_tag')!r}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n### digest resource\n\n")
+              summary.write(f"- uuid: {data.get('uuid')}\n")
+              summary.write(f"- image name: `{data.get('docker_registry_image_name')}`\n")
+              summary.write(f"- image tag: `{data.get('docker_registry_image_tag')}`\n")
+              summary.write(f"- address: {data.get('fqdn')}\n")
+          with open("app_uuid.txt", "w", encoding="utf-8") as handle:
+              handle.write(str(data.get("uuid")))
+          PY
+
+      - name: Deploy it and wait until it is healthy
+        env:
+          COOLIFY_URL: ${{ vars.COLLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          uuid="$(cat app_uuid.txt)"
+          body="$(python - "$uuid" <<'PY'
+          import json
+          import sys
+
+          print(json.dumps({"uuid": sys.argv[1], "force": False}))
+          PY
+          )"
+          status="$(printf '%s' "$body" | curl -sS -o deploy.json -w '%{http_code}' \
+            -X POST -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Content-Type: application/json" -H "Accept: application/json" \
+            --data-binary @- "$url/api/v1/deploy")"
+          echo "deploy: HTTP $status"
+          head -c 400 deploy.json || true
+          echo
+          if [ "$status" != "200" ] && [ "$status" != "201" ]; then
+            echo "::error::Coolify refused the deploy with $status"
+            exit 1
+          fi
+          last=""
+          for attempt in $(seq 1 40); do
+            sleep 10
+            curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+              "$url/api/v1/applications/$uuid" -o app.json
+            last="$(python -c 'import json,pathlib; d=json.loads(pathlib.Path("app.json").read_text()); print(d.get("status"))')"
+            echo "poll $attempt: status=$last"
+            case "$last" in
+              running*healthy*) echo "the digest resource is up: $last"; break ;;
+            esac
+            if [ "$attempt" = "40" ]; then
+              echo "::error::the digest resource never became healthy; last status was '$last'"
+              exit 1
+            fi
+          done
+          {
+            echo
+            echo "### deployed"
+            echo
+            echo "- status: \`$last\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Serve a request from its own address
+        env:
+          COOLIFY_URL: ${{ vars.COLLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          uuid="$(cat app_uuid.txt)"
+          curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/applications/$uuid" -o app.json
+          address="$(python -c 'import json,pathlib; d=json.loads(pathlib.Path("app.json").read_text()); print(d.get("fqdn") or "")')"
+          if [ -z "$address" ]; then
+            echo "::error::the resource has no address to probe"
+            exit 1
+          fi
+          for attempt in 1 2 3 4 5 6; do
+            code="$(curl -sS -o health.json -w '%{http_code}' --max-time 15 "${address%/}/health" || true)"
+            echo "probe $attempt: $address/health -> $code"
+            if [ "$code" = "200" ]; then
+              head -c 200 health.json || true
+              echo
+              echo "- \`$address/health\` answered 200" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$address/health never answered 200"
+          exit 1
 
   deploy:
     name: deploy (coolify)

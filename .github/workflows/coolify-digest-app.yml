@@ -168,12 +168,27 @@ jobs:
             echo "nothing was created in this run, so there is nothing to deploy"
             exit 0
           fi
-          status="$(curl -sS -o deploy.json -w '%{http_code}' \
-            -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
-            "$url/api/v1/deploy?uuid=$uuid&force=false")"
+          # Coolify answers 405 to the GET form of this endpoint now: "This
+          # endpoint has changed to a POST request." The body carries the uuid
+          # and force=false, and a non-2xx is a failure, not a note in the log.
+          body="$(python - "$uuid" <<'PY'
+          import json
+          import sys
+
+          print(json.dumps({"uuid": sys.argv[1], "force": False}))
+          PY
+          )"
+          status="$(printf '%s' "$body" | curl -sS -o deploy.json -w '%{http_code}' \
+            -X POST -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Content-Type: application/json" -H "Accept: application/json" \
+            --data-binary @- "$url/api/v1/deploy")"
           echo "deploy: HTTP $status"
           head -c 400 deploy.json || true
           echo
+          if [ "$status" != "200" ] && [ "$status" != "201" ]; then
+            echo "::error::Coolify refused the deploy with $status. The resource exists but nothing was deployed."
+            exit 1
+          fi
           # Report the state, do not declare success: the health of the container
           # is what decides that, and it is read in the next step.
           echo "### deploy requested" >> "$GITHUB_STEP_SUMMARY"
