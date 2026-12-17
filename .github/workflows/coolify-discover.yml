@@ -95,3 +95,54 @@ jobs:
             echo "Read-only. Nothing created, nothing changed, nothing deployed."
             echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Read the projects and their environments
+        # The application payload names its environment by numeric id, not by
+        # uuid, and the create call wants a project uuid, a server uuid and an
+        # environment name or uuid. So they are read, not guessed.
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          status="$(curl -sS -o projects.json -w '%{http_code}' \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/projects")"
+          echo "projects: HTTP $status"
+          python - <<'PY'
+          import json
+          import pathlib
+
+          data = json.loads(pathlib.Path("projects.json").read_text())
+          projects = data if isinstance(data, list) else data.get("data") or []
+          print(f"{len(projects)} project(s)")
+          for project in projects:
+              print(f"- project `{project.get('name')}` uuid `{project.get('uuid')}`")
+              for env in project.get("environments") or []:
+                  print(f"    - environment `{env.get('name')}` uuid `{env.get('uuid')}`")
+          PY
+
+      - name: Read the servers and their destinations
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          status="$(curl -sS -o servers.json -w '%{http_code}' \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/servers")"
+          echo "servers: HTTP $status"
+          python - <<'PY'
+          import json
+          import pathlib
+
+          data = json.loads(pathlib.Path("servers.json").read_text())
+          servers = data if isinstance(data, list) else data.get("data") or []
+          print(f"{len(servers)} server(s)")
+          for server in servers:
+              print(f"- server `{server.get('name')}` uuid `{server.get('uuid')}` ip `{server.get('ip')}`")
+              for destination in server.get("destinations") or []:
+                  print(f"    - destination `{destination.get('name')}` uuid `{destination.get('uuid')}` network `{destination.get('network')}`")
+          PY
