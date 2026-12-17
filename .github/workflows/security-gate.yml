@@ -615,6 +615,40 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Refuse to decide unless every scanner job succeeded
+        # The policy layer judges the output of six scanners. A job that failed,
+        # was cancelled or never ran leaves no report, and no report reads exactly
+        # like "found nothing". So the decision job refuses to decide at all
+        # unless all six finished green.
+        env:
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          TRUFFLEHOG_RESULT: ${{ needs.secrets-verified.result }}
+          CODE_RESULT: ${{ needs.code.result }}
+          DEPS_RESULT: ${{ needs.deps.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+          WORKFLOWS_RESULT: ${{ needs.workflows.result }}
+        run: |
+          set -euo pipefail
+          failed=""
+          for pair in \
+            "secrets:$SECRETS_RESULT" \
+            "secrets-verified:$TRUFFLEHOG_RESULT" \
+            "code:$CODE_RESULT" \
+            "deps:$DEPS_RESULT" \
+            "image:$IMAGE_RESULT" \
+            "workflows:$WORKFLOWS_RESULT"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$name: $result"
+            if [ "$result" != "success" ]; then
+              failed="$failed $name($result)"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::a scanner job did not succeed:$failed. The policy layer will not decide on a partial scan."
+            exit 1
+          fi
+
       - name: Collect the scanner output
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
