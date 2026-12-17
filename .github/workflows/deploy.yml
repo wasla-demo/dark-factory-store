@@ -18,6 +18,12 @@ name: deploy-and-probe
 on:
   push:
     branches: [main]
+  # Pull requests run this workflow for one reason: so the attest job can be
+  # exercised and proven before the digest is ever used to deploy. Every job
+  # that touches a running system is excluded on this event (see the deploy,
+  # probe and mirror conditions below), so a pull request only builds, signs,
+  # attests and verifies an image that nothing deploys.
+  pull_request:
   workflow_dispatch:
     inputs:
       sha:
@@ -36,7 +42,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: deploy-main
+  group: deploy-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -48,6 +54,169 @@ env:
   LEAK_TIMEOUT_SECONDS: 5
 
 jobs:
+  # Build the image CI can vouch for, and say so in a way anybody can check.
+  #
+  # This job does NOT deploy. It builds the image from this commit, pushes it to
+  # this repository's own registry, signs it keyless, and attaches a provenance
+  # statement naming the commit, the workflow and the run that produced it. Then
+  # it verifies its own work with the identity pinned, because a signature nobody
+  # checks is decoration.
+  #
+  # What it is for: the day the deploy step is switched from "Coolify builds from
+  # git" to "deploy this digest", the verification below is what stands between a
+  # pull request and the live site. The deploy job is untouched on purpose until
+  # that decision is made; see docs/security-model.md.
+  attest:
+    name: attest (image digest)
+    # A pull request from a fork gets a read-only token, so it could not push the
+    # image to GHCR; skip it there rather than fail a contributor's build.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up docker buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+
+      - name: Work out the image name and tag
+        id: image
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          name="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          echo "ref=ghcr.io/$owner/$name" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR with the run's own token
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+
+      - name: Build and push, then record the digest
+        id: build
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          IMAGE_TAG: ${{ steps.image.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="$IMAGE_REF"
+          tag="$IMAGE_TAG"
+          docker buildx build \
+            --push \
+            --tag "$image:$tag" \
+            --file Dockerfile \
+            . > /dev/null
+          digest="$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' \
+            | python -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pinned=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "built $image:$tag as $digest"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Write the provenance statement
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+
+          digest = os.environ["IMAGE_DIGEST"].split(":", 1)[1]
+          image = os.environ["IMAGE_REF"]
+          commit = os.environ["GITHUB_SHA"]
+          run = os.environ["GITHUB_RUN_ID"]
+          statement = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "subject": [{"name": image, "digest": {"sha256": digest}}],
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": "https://github.com/wasla-demo/dark-factory-store/deploy",
+                      "externalParameters": {
+                          "commit": commit,
+                          "ref": os.environ["GITHUB_REF"],
+                      },
+                      "resolvedDependencies": [
+                          {
+                              "uri": f"git+https://github.com/{os.environ['GITHUB_REPOSITORY']}@{commit}",
+                              "digest": {"gitCommit": commit},
+                          }
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {
+                          "id": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+                          "/.github/workflows/deploy.yml"
+                      },
+                      "metadata": {
+                          "invocationId": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+                          f"/actions/runs/{run}"
+                      },
+                  },
+              },
+          }
+          with open("provenance.json", "w", encoding="utf-8") as handle:
+              json.dump(statement, handle, indent=2)
+          PY
+
+      - name: Sign and attest the digest
+        env:
+          PINNED: ${{ steps.build.outputs.pinned }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$PINNED"
+          cosign attest --yes \
+            --type slsaprovenance \
+            --predicate provenance.json \
+            "$PINNED"
+
+      - name: Verify the signature and the attestation, with the identity pinned
+        env:
+          PINNED: ${{ steps.build.outputs.pinned }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # The identity is the whole point: this workflow, in this repository, on
+          # main or on a pull request's merge ref. Nothing else may deploy.
+          identity="^https://github.com/${REPO}/\.github/workflows/deploy\.yml@refs/(heads/main|pull/[0-9]+/merge)$"
+          issuer='https://token.actions.githubusercontent.com'
+          cosign verify --certificate-identity-regexp "$identity" \
+            --certificate-oidc-issuer "$issuer" "$PINNED"
+          cosign verify-attestation --type slsaprovenance \
+            --certificate-identity-regexp "$identity" \
+            --certificate-oidc-issuer "$issuer" "$PINNED"
+          {
+            echo "### attested digest"
+            echo
+            echo '```'
+            echo "$PINNED"
+            echo '```'
+            echo
+            echo "Commit $COMMIT, signed keyless by this workflow and verified against"
+            echo "the identity above. The deploy job does not use it yet."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   deploy:
     name: deploy (coolify)
     # A manual run that names a commit to expect is a probe test, not a
