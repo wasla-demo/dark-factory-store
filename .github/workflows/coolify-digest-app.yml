@@ -61,10 +61,22 @@ jobs:
         run: |
           set -euo pipefail
           url="${COOLIFY_URL%/}"
+          # Coolify rejects a sha256: value in the tag field ("The docker registry
+          # image tag field format is invalid"), and its own image rule accepts
+          # exactly registry/image@sha256:hash. So the marker goes on the image
+          # name and the bare 64 hex characters go in the tag.
           case "$IMAGE_DIGEST" in
             sha256:*) ;;
             *) echo "::error::image_digest must be a sha256: digest, got '$IMAGE_DIGEST'"; exit 1 ;;
           esac
+          digest_hex="${IMAGE_DIGEST#sha256:}"
+          case "$digest_hex" in
+            *[!0-9a-f]* | "") echo "::error::the digest is not 64 lowercase hex characters: '$IMAGE_DIGEST'"; exit 1 ;;
+          esac
+          if [ "${#digest_hex}" -ne 64 ]; then
+            echo "::error::the digest is ${#digest_hex} characters, not 64: '$IMAGE_DIGEST'"
+            exit 1
+          fi
           # Look before creating: a second resource with the same name is how you
           # end up with two things claiming to be the app.
           curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
@@ -100,8 +112,8 @@ jobs:
               "destination_uuid": os.environ["DESTINATION_UUID"],
               "name": os.environ["APP_NAME"],
               "description": "Runs the image digest CI attested. Created by coolify-digest-app.yml.",
-              "docker_registry_image_name": "ghcr.io/wasla-demo/dark-factory-store",
-              "docker_registry_image_tag": os.environ["IMAGE_DIGEST"],
+              "docker_registry_image_name": "ghcr.io/wasla-demo/dark-factory-store@sha256",
+              "docker_registry_image_tag": os.environ["IMAGE_DIGEST"].split(":", 1)[1],
               "ports_exposes": "8000",
               "health_check_enabled": True,
               "health_check_path": "/health",
