@@ -14,7 +14,10 @@ name: deploy-and-probe
 # a single Coolify call is made.
 #
 # workflow_dispatch exists so a deployment can be retried after a secret or a
-# variable changes, without pushing an empty commit to main.
+# variable changes, without pushing an empty commit to main. A dispatch may name
+# a commit, and a commit on a branch can have a green gates run of its own, so
+# naming one is not the same as choosing main: the job checks that the commit is
+# an ancestor of main before it waits on anything, and refuses one that is not.
 on:
   push:
     branches: [main]
@@ -27,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: commit to deploy; empty means the current tip of main
+        description: commit to deploy, which must already be on main; empty means the current tip of main
         required: false
       expected_sha:
         description: probe only, nothing is deployed; the commit the live app must report, so the probe's failure path can be tested
@@ -489,7 +492,7 @@ jobs:
         env:
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
 
-      - name: Wait for both gates to pass on this commit
+      - name: Prove the commit is on main, then wait for both gates
         id: gates
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -513,6 +516,31 @@ jobs:
           fi
           echo "gated commit: $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          # A commit that the gates passed is not the same claim as a commit that is
+          # on main: a branch commit has a green gates run of its own, and a
+          # dispatch can name any sha it likes. The compare API answers the second
+          # claim. Comparing main with this commit, a commit that is already in
+          # main is either identical to it or behind it, and its merge base is
+          # itself; ahead, diverged, or an answer that cannot be read stops the job
+          # here, before thirty minutes are spent waiting for gates that would pass.
+          compare="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" --max-time 60 \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/main...$sha")"
+          relation="$(printf '%s' "$compare" | jq -r '.status // "unreadable"')"
+          base_sha="$(printf '%s' "$compare" | jq -r '.merge_base_commit.sha // empty')"
+          echo "against main: $relation, merge base ${base_sha:-unknown}"
+          case "$relation" in
+            identical|behind) ;;
+            *)
+              echo "::error::$sha is not on main ($relation), so it is not deployable"
+              exit 1
+              ;;
+          esac
+          if [ "$base_sha" != "$sha" ]; then
+            echo "::error::$sha is not an ancestor of main: the merge base is ${base_sha:-unknown}"
+            exit 1
+          fi
 
           # A push to main starts this workflow and both gates at the same moment,
           # so the gates are not a precondition to check, they are something to
