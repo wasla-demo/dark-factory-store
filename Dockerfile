@@ -8,6 +8,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv
 
+# pip itself is the one tool in this image that does not come from the lock file:
+# the base image ships its own copy. It is upgraded here at a pinned version for
+# the same reason everything else is pinned. Left alone, the copy in the base is
+# whatever the image was built with, which is what the image scan keeps reporting
+# and what nobody can fix from this repository; left unpinned, every build would
+# install a different pip and the report would change on a day nothing here did.
+# 26.3.1 is the release published when this line was written, 2026-12-17.
+RUN pip install --no-cache-dir --upgrade "pip==26.3.1"
+
 # Every package, including the transitive ones, comes from the lock file with the
 # hash it was resolved to. --require-hashes makes pip refuse anything that does
 # not match, so a swapped or re-uploaded wheel fails the build instead of
