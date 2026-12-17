@@ -95,3 +95,41 @@ def test_bump_moves_both_the_pin_and_the_file(
     assert updated["expires_on"] == "2027-01-16"
     assert "sha256:new" in (tmp_path / ".github" / "workflows" / "gate.yml").read_text()
     assert "sha256:new" in pin_path.read_text()
+
+
+def test_a_pin_that_names_another_host_is_refused() -> None:
+    pin = {
+        "name": "evil",
+        "image": "evil.example/aquasecurity/trivy-db",
+        "registry": "ecr-public",
+        "tag": "latest",
+    }
+    with pytest.raises(pins.PinError, match="ecr-public"):
+        pins.resolve(pin)
+
+
+def test_a_pin_that_names_another_registry_host_is_refused() -> None:
+    pin = {"name": "evil", "image": "169.254.169.254/latest", "registry": "ecr-public"}
+    with pytest.raises(pins.PinError):
+        pins.resolve(pin)
+
+
+def test_a_repository_that_is_not_a_path_is_refused() -> None:
+    for repository in ("../../etc/passwd", "a b/c", "aquasecurity/trivy-db?x=1", "a@b/c"):
+        with pytest.raises(pins.PinError, match="repository"):
+            pins._checked_repository(repository)
+
+
+def test_a_tag_that_is_not_a_tag_is_refused() -> None:
+    for tag in ("../../x", "a/b", "", "a b"):
+        with pytest.raises(pins.PinError, match="tag"):
+            pins._checked_tag(tag)
+
+
+def test_a_host_off_the_allowlist_is_refused_before_any_connection() -> None:
+    with pytest.raises(pins.PinError, match="not a registry"):
+        pins._get("evil.example", "/v2/x/manifests/latest")
+
+
+def test_the_allowed_hosts_are_the_two_registries() -> None:
+    assert pins.ALLOWED_HOSTS == frozenset({"public.ecr.aws", "hub.docker.com"})
