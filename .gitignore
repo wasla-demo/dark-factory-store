@@ -13,3 +13,7 @@ venv/
 .gates/last-run/
 # the private acceptance suite is cloned here by CI, never committed
 .holdout/
+
+# mutmut's working copy and its cache
+mutants/
+.mutmut-cache
