@@ -1,7 +1,9 @@
-"""The pin expiry rule, tested without a registry.
+"""The pin rules, tested without a registry.
 
 A pin that never expires is the failure this guards against, and it fails
-quietly: every run stays green while the data behind the pin ages.
+quietly: every run stays green while the data behind the pin ages. The second
+failure is a pin with a second copy: the copy is what gets bumped, or what does
+not, and nobody notices until the two disagree.
 """
 
 import datetime as dt
@@ -21,21 +23,17 @@ pins = importlib.util.module_from_spec(_spec)
 sys.modules["pins"] = pins
 _spec.loader.exec_module(pins)
 
+DIGEST = "sha256:" + "a" * 64
+NEWER = "sha256:" + "b" * 64
 
-def pin_file(tmp_path: Path, digest: str, expires: str) -> dict:
-    workflow = tmp_path / ".github" / "workflows"
-    workflow.mkdir(parents=True)
-    (workflow / "gate.yml").write_text(
-        "env:\n  TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db@" + digest + "\n",
-        encoding="utf-8",
-    )
+
+def pin_file(tmp_path: Path, digest: str = DIGEST, expires: str = "2027-01-15") -> dict:
     return {
         "pins": [
             {
                 "name": "trivy-db",
-                "file": ".github/workflows/gate.yml",
-                "variable": "TRIVY_DB_REPOSITORY",
                 "image": "public.ecr.aws/aquasecurity/trivy-db",
+                "registry": "ecr-public",
                 "digest": digest,
                 "pinned_on": "2026-12-16",
                 "validity_days": 30,
@@ -47,70 +45,83 @@ def pin_file(tmp_path: Path, digest: str, expires: str) -> dict:
 
 def test_a_current_pin_has_no_problems(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pins, "ROOT", tmp_path)
-    payload = pin_file(tmp_path, "sha256:abc", "2027-01-15")
-    assert pins.check(payload, today=dt.date(2026, 12, 17)) == []
+    assert pins.check(pin_file(tmp_path), today=dt.date(2026, 12, 17)) == []
 
 
 def test_an_expired_pin_is_a_problem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pins, "ROOT", tmp_path)
-    payload = pin_file(tmp_path, "sha256:abc", "2026-12-01")
-    problems = pins.check(payload, today=dt.date(2026, 12, 17))
+    problems = pins.check(pin_file(tmp_path, expires="2026-12-01"), today=dt.date(2026, 12, 17))
     assert len(problems) == 1
     assert "expired on 2026-12-01" in problems[0]
     assert "16 day(s) ago" in problems[0]
 
 
-def test_a_file_that_no_longer_holds_the_digest_is_a_problem(
+def test_a_digest_that_is_not_a_digest_is_a_problem(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pins, "ROOT", tmp_path)
-    payload = pin_file(tmp_path, "sha256:abc", "2027-01-15")
-    payload["pins"][0]["digest"] = "sha256:def"
-    problems = pins.check(payload, today=dt.date(2026, 12, 17))
+    problems = pins.check(pin_file(tmp_path, digest="sha256:abc"), today=dt.date(2026, 12, 17))
+    assert problems and "is not a digest" in problems[0]
+
+
+def test_a_second_copy_of_the_digest_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole point of the single source: a workflow that writes the digest out."""
+    monkeypatch.setattr(pins, "ROOT", tmp_path)
+    workflow = tmp_path / ".github" / "workflows"
+    workflow.mkdir(parents=True)
+    (workflow / "gate.yml").write_text(f"env:\n  TRIVY_DB_REPOSITORY: x@{DIGEST}\n", encoding="utf-8")
+    problems = pins.check(pin_file(tmp_path), today=dt.date(2026, 12, 17))
     assert len(problems) == 1
-    assert "no longer holds" in problems[0]
+    assert "also written in" in problems[0]
+    assert ".github/workflows/gate.yml" in problems[0]
 
 
-def test_a_missing_file_is_a_problem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_pins_with_one_name_is_a_problem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pins, "ROOT", tmp_path)
-    payload = pin_file(tmp_path, "sha256:abc", "2027-01-15")
-    payload["pins"][0]["file"] = ".github/workflows/absent.yml"
+    payload = pin_file(tmp_path)
+    payload["pins"].append(dict(payload["pins"][0]))
     problems = pins.check(payload, today=dt.date(2026, 12, 17))
-    assert problems and "does not exist" in problems[0]
+    assert any("share this name" in problem for problem in problems)
 
 
-def test_bump_moves_both_the_pin_and_the_file(
+def test_value_prints_the_reference_a_workflow_uses() -> None:
+    pin = pin_file(Path("."))["pins"][0]
+    assert pins.value(pin) == f"public.ecr.aws/aquasecurity/trivy-db@{DIGEST}"
+
+
+def test_value_refuses_a_pin_that_is_not_a_digest() -> None:
+    pin = pin_file(Path("."), digest="sha256:abc")["pins"][0]
+    with pytest.raises(pins.PinError, match="not a digest"):
+        pins.value(pin)
+
+
+def test_bump_rewrites_the_pin_file_and_nothing_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pins, "ROOT", tmp_path)
-    payload = pin_file(tmp_path, "sha256:old", "2027-01-15")
     pin_path = tmp_path / ".gates" / "pins.json"
     pin_path.parent.mkdir(parents=True)
-    pin_path.write_text(json.dumps(payload), encoding="utf-8")
-    monkeypatch.setattr(pins, "PIN_FILE", pin_path)
+    payload = pin_file(tmp_path)
+    pin_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    workflow = tmp_path / ".github" / "workflows"
+    workflow.mkdir(parents=True)
+    gate = workflow / "gate.yml"
+    gate.write_text("env:\n  TRIVY_DB_REPOSITORY: read at run time\n", encoding="utf-8")
+    before = gate.read_text(encoding="utf-8")
 
-    updated = pins.bump(payload, "trivy-db", "sha256:new", today=dt.date(2026, 12, 17))
+    updated = pins.bump(payload, "trivy-db", NEWER, today=dt.date(2026, 12, 17))
 
-    assert updated["digest"] == "sha256:new"
+    assert updated["digest"] == NEWER
+    assert json.loads(pin_path.read_text(encoding="utf-8"))["pins"][0]["digest"] == NEWER
+    assert gate.read_text(encoding="utf-8") == before
     assert updated["expires_on"] == "2027-01-16"
-    assert "sha256:new" in (tmp_path / ".github" / "workflows" / "gate.yml").read_text()
-    assert "sha256:new" in pin_path.read_text()
 
 
 def test_a_pin_that_names_another_host_is_refused() -> None:
-    pin = {
-        "name": "evil",
-        "image": "evil.example/aquasecurity/trivy-db",
-        "registry": "ecr-public",
-        "tag": "latest",
-    }
+    pin = {"name": "evil", "image": "evil.example/a/b", "registry": "ecr-public", "tag": "latest"}
     with pytest.raises(pins.PinError, match="ecr-public"):
-        pins.resolve(pin)
-
-
-def test_a_pin_that_names_another_registry_host_is_refused() -> None:
-    pin = {"name": "evil", "image": "169.254.169.254/latest", "registry": "ecr-public"}
-    with pytest.raises(pins.PinError):
         pins.resolve(pin)
 
 
