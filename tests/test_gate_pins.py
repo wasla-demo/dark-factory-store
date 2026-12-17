@@ -71,14 +71,18 @@ def test_a_second_copy_of_the_digest_is_a_problem(
     monkeypatch.setattr(pins, "ROOT", tmp_path)
     workflow = tmp_path / ".github" / "workflows"
     workflow.mkdir(parents=True)
-    (workflow / "gate.yml").write_text(f"env:\n  TRIVY_DB_REPOSITORY: x@{DIGEST}\n", encoding="utf-8")
+    (workflow / "gate.yml").write_text(
+        f"env:\n  TRIVY_DB_REPOSITORY: x@{DIGEST}\n", encoding="utf-8"
+    )
     problems = pins.check(pin_file(tmp_path), today=dt.date(2026, 12, 17))
     assert len(problems) == 1
     assert "also written in" in problems[0]
     assert ".github/workflows/gate.yml" in problems[0]
 
 
-def test_two_pins_with_one_name_is_a_problem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_pins_with_one_name_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(pins, "ROOT", tmp_path)
     payload = pin_file(tmp_path)
     payload["pins"].append(dict(payload["pins"][0]))
