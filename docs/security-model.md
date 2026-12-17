@@ -73,13 +73,17 @@ check does. This repo makes that loud rather than silent:
 
 Two things went in. Only one of them is a control GitHub enforces.
 
-1. **`CODEOWNERS`** names `@wasla-demo` as the owner of `.gates/`, `.github/workflows/` and
-   `CODEOWNERS` itself. It is a file, not a control: it does nothing until the branch rule "Require
-   review from Code Owners" is switched on, and that rule is **off**. GitHub never lets an author
-   approve their own pull request, and this repository has exactly one account with write access
-   (Settings > Access: "0 collaborators have access to this repository"), so switching it on today
-   would block every pull request forever, the owner's own included. It stays off until a second
-   identity exists that can approve.
+1. **`CODEOWNERS`** names `@wasla-demo` and `@qbizns` as the owners of `.gates/`,
+   `.github/workflows/` and `CODEOWNERS` itself. A file is not a control on its own: it does nothing
+   until the branch rule "Require review from Code Owners" is switched on. That rule was **off**
+   while this repository had one account with write access, because GitHub never lets an author
+   approve their own pull request, so the rule would have blocked every gate change forever, the
+   owner's own included. On 2026-12-17 a second identity (`qbizns`) was added as a collaborator and
+   both accounts were named here, in that order: the file first, then the rule, because the rule
+   would have blocked the change that makes it possible. The rule is now **on**, together with
+   "Dismiss stale pull request approvals when new commits are pushed". Proven the same day: a pull
+   request touching `.gates/` reported "Merging is blocked - Waiting on code owner review from
+   qbizns", and was closed rather than approved.
 2. **The workflow scan** (`zizmor` and `actionlint`, both pinned by image digest) reads the workflow
    files themselves and feeds its findings into the same policy layer as the other scanners. It
    catches the accidental version of the attack: an unpinned action, a permission grant wider than
@@ -142,3 +146,24 @@ python .gates/gates.py --only holdout --record-holdout-baseline
 
 That writes the file and stops. Committing it is a gate change: branch, commit,
 label, pull request.
+
+## Reading a red mutation run
+
+The mutation stage asks a different question from the test suite: not "do the tests pass" but
+"would the tests notice if this line were wrong". It mutates the code the pull request changed and
+counts how many mutants the suite killed.
+
+- **Scope.** Only mutants whose function overlaps a line the change wrote under `app/`. mutmut runs
+  over all of `app/` because its copy of the tree has to import, and the stage then scores the
+  changed part. The whole run takes about twenty seconds on this repository.
+- **Nothing to mutate** is a pass, and the run says so by name: "nothing to mutate: no changed
+  lines under app/". It is a pass by scope, not by quality, and the output never lets the two look
+  the same.
+- **A survivor is named.** Every mutant that was not killed is printed with its id and its line,
+  e.g. `not killed (survived): app.seed.x_seed_if_requested__mutmut_7  app/seed.py:5`, so the next
+  step is a test to write, not a percentage to argue with.
+- **The floor** is `mutation.floor_percent` in `.gates/security-policy.json`, 60% today. It lives in
+  the policy file so changing it is a change to the gate and needs the label.
+- **A mutant with no tests at all** counts against the score. Today all 18 of those are in
+  `app/db.py::make_engine`, which no test reaches; the honest reading is that the line is untested,
+  not that the mutation was clever.
