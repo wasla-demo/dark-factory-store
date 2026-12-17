@@ -1164,7 +1164,23 @@ def changed_app_lines() -> tuple[dict[str, set[int]], str]:
 
 
 def mutant_span(name: str) -> tuple[str, int, int] | None:
-    """The file and line span a mutant name belongs to, from the module's own AST."""
+    """The file and line span a mutant name belongs to, from the module's own AST.
+
+    Three answers, in order, and the third one is the point of the fallback:
+
+    1. a function, a method or a class mutmut named, which is the span of that node;
+    2. a module-level name, such as a constant mutmut mutated, which is the span of
+       the assignment that defines it;
+    3. the whole module, for a mutant on module-level code that has no name to
+       find (an expression, a decorator, a bare call).
+
+    Without 3, a mutant that resolved to nothing was counted as outside the scope
+    and quietly dropped: a change to a module-level line scored as if the line had
+    no mutants at all. Returning the module span instead means the file's changed
+    lines decide, which can only pull more mutants in, never fewer. The cost is
+    real and worth stating: a module-level mutant that survives now counts against
+    the floor, where before it was invisible.
+    """
     head = name.split("__mutmut_")[0]
     parts = head.split(".")
     if len(parts) < 2:
@@ -1175,7 +1191,8 @@ def mutant_span(name: str) -> tuple[str, int, int] | None:
     if not source.exists():
         return None
     try:
-        tree = ast.parse(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
+        tree = ast.parse(text)
     except (OSError, SyntaxError):
         return None
     wanted = {leaf, leaf[2:] if leaf.startswith("x_") else leaf}
@@ -1184,7 +1201,17 @@ def mutant_span(name: str) -> tuple[str, int, int] | None:
             if node.name in wanted:
                 end = getattr(node, "end_lineno", None) or node.lineno
                 return path, node.lineno, end
-    return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id in wanted for target in targets):
+            end = getattr(node, "end_lineno", None) or node.lineno
+            return path, node.lineno, end
+    return path, 1, max(len(text.splitlines()), 1)
 
 
 def in_scope(scope: dict[str, set[int]], span: tuple[str, int, int] | None) -> bool:

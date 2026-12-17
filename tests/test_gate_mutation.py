@@ -51,6 +51,27 @@ def test_a_mutant_name_resolves_to_its_function_span() -> None:
     assert last >= first
 
 
+def test_a_module_level_constant_resolves_to_the_line_that_defines_it() -> None:
+    span = gates.mutant_span("app.payment.x_DECLINED_TOKEN__mutmut_1")
+    assert span is not None
+    path, first, last = span
+    assert path == "app/payment.py"
+    source = (GATES.parents[1] / path).read_text().splitlines()
+    assert "DECLINED_TOKEN" in source[first - 1]
+    assert last >= first
+
+
+def test_a_nameless_module_level_mutant_falls_back_to_the_whole_module() -> None:
+    # The mutant mutmut could not name has no line to find, so the module is its
+    # span. Dropping it instead is what let a changed module-level line score as
+    # if it had no mutants.
+    span = gates.mutant_span("app.settings.x_nothing_named_this__mutmut_2")
+    assert span is not None
+    path, first, last = span
+    assert (path, first) == ("app/settings.py", 1)
+    assert last == len((GATES.parents[1] / path).read_text().splitlines())
+
+
 def test_an_unknown_mutant_name_resolves_to_nothing() -> None:
     assert gates.mutant_span("app.nope.x_missing__mutmut_1") is None
     assert gates.mutant_span("nonsense") is None

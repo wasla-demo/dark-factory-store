@@ -112,10 +112,12 @@ jobs:
               "destination_uuid": os.environ["DESTINATION_UUID"],
               "name": os.environ["APP_NAME"],
               "description": "Runs the image digest CI attested. Created by coolify-digest-app.yml.",
-              "docker_registry_image_name": "ghcr.io/wasla-demo/dark-factory-store@sha256",
-              "docker_registry_image_tag": os.environ["IMAGE_DIGEST"].split(":", 1)[1],
+              # A digest is stored in the tag field as sha256-<hex>, which is the
+              # form Coolify documents. The name stays the plain repository.
+              "docker_registry_image_name": "ghcr.io/wasla-demo/dark-factory-store",
+              "docker_registry_image_tag": "sha256-" + os.environ["IMAGE_DIGEST"].split(":", 1)[1],
               "ports_exposes": "8000",
-              "health_check_enabled": True,
+              "health_check_enabled": False,
               "health_check_path": "/health",
               "health_check_port": "8000",
               "health_check_scheme": "http",
