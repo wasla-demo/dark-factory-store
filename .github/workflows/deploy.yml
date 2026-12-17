@@ -324,9 +324,15 @@ jobs:
           import json
           import sys
 
+          # The image declares its own HEALTHCHECK (python against
+          # 127.0.0.1:8000/health). Coolify's own check is turned off on this
+          # resource so the image's healthcheck is what decides: the slim base
+          # image ships no curl, and a health check that fails because a tool is
+          # missing is a false alarm, not a finding.
           print(json.dumps({
               "docker_registry_image_name": sys.argv[1],
               "docker_registry_image_tag": sys.argv[2],
+              "health_check_enabled": False,
           }))
           PY
           )"
@@ -393,8 +399,18 @@ jobs:
               "$url/api/v1/applications/$uuid" -o app.json
             last="$(python -c 'import json,pathlib; d=json.loads(pathlib.Path("app.json").read_text()); print(d.get("status"))')"
             echo "poll $attempt: status=$last"
+            # "running:unhealthy" contains the word healthy, so a glob of
+            # running*healthy* calls an unhealthy container up. The status has to
+            # be exactly running:healthy, and anything saying unhealthy fails.
             case "$last" in
-              running*healthy*) echo "the digest resource is up: $last"; break ;;
+              *unhealthy*)
+                echo "::error::the digest resource came up unhealthy: '$last'"
+                exit 1
+                ;;
+              running:healthy)
+                echo "the digest resource is up: $last"
+                break
+                ;;
             esac
             if [ "$attempt" = "40" ]; then
               echo "::error::the digest resource never became healthy; last status was '$last'"
