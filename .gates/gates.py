@@ -27,6 +27,7 @@ and carries on, because a status feed must never be able to turn a green run red
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -49,6 +50,8 @@ ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = ROOT / ".gates" / "report.json"
 SECRETS_BASELINE_PATH = ROOT / ".gates" / "secrets-baseline.json"
 HOLDOUT_DIR = Path(os.environ.get("HOLDOUT_DIR", ROOT / ".holdout"))
+MUTATION_DIR = ROOT / "mutants"
+MUTATION_CACHE = ROOT / ".mutmut-cache"
 # What the acceptance suite passed on main, recorded by a run on main. See the
 # classification section for why it is a committed file and not a cache.
 HOLDOUT_BASELINE = Path(
@@ -1106,6 +1109,233 @@ def teardown() -> None:
     RUNTIME.update(base_url=None, admin_token=None, container=None)
 
 
+# ------------------------------------------------------------------ mutation
+#
+# The floor is about the code the change touched, not the repository: a pull
+# request is judged on the lines it wrote. mutmut runs over all of app/, because
+# its copy of the tree has to import, and this stage then scores only the mutants
+# whose function overlaps a changed line. The whole run costs about fifteen
+# seconds today, so the cheap part is the running and the careful part is scope.
+#
+# The stage always says what it scored. "Nothing to mutate" is a pass with the
+# reason printed, never a silent green.
+
+
+def mutation_floor() -> float:
+    """The floor, from the policy file so changing it needs the gate label."""
+    path = ROOT / ".gates" / "security-policy.json"
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 60.0
+    section = policy.get("mutation") or {}
+    try:
+        return float(section.get("floor_percent", 60.0))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def changed_app_lines() -> tuple[dict[str, set[int]], str]:
+    """Lines added or changed under app/, and the base they were compared to."""
+    ref = os.environ.get("GITHUB_BASE_REF") or "main"
+    base = os.environ.get("MUTATION_BASE") or f"origin/{ref}"
+    code, _ = run(["git", "rev-parse", "--verify", base], timeout=60)
+    if code != 0:
+        run(["git", "fetch", "--no-tags", "origin", ref], timeout=120)
+        code, _ = run(["git", "rev-parse", "--verify", base], timeout=60)
+    if code != 0:
+        return {}, ""
+    code, diff = run(["git", "diff", "--unified=0", f"{base}...HEAD", "--", "app"], timeout=60)
+    if code != 0:
+        return {}, ""
+    lines: dict[str, set[int]] = {}
+    current = ""
+    for row in diff.splitlines():
+        if row.startswith("+++ b/"):
+            current = row[6:]
+            lines.setdefault(current, set())
+        elif row.startswith("@@") and current:
+            match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", row)
+            if match:
+                start = int(match.group(1))
+                count = int(match.group(2) or 1)
+                lines[current].update(range(start, start + count))
+    return {name: rows for name, rows in lines.items() if rows}, base
+
+
+def mutant_span(name: str) -> tuple[str, int, int] | None:
+    """The file and line span a mutant name belongs to, from the module's own AST."""
+    head = name.split("__mutmut_")[0]
+    parts = head.split(".")
+    if len(parts) < 2:
+        return None
+    module, leaf = ".".join(parts[:-1]), parts[-1]
+    path = module.replace(".", "/") + ".py"
+    source = ROOT / path
+    if not source.exists():
+        return None
+    try:
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return None
+    wanted = {leaf, leaf[2:] if leaf.startswith("x_") else leaf}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            if node.name in wanted:
+                end = getattr(node, "end_lineno", None) or node.lineno
+                return path, node.lineno, end
+    return None
+
+
+def in_scope(scope: dict[str, set[int]], span: tuple[str, int, int] | None) -> bool:
+    """Is any line of this mutant's span a line the change wrote?"""
+    if span is None:
+        return False
+    path, first, last = span
+    rows = scope.get(path)
+    if not rows:
+        return False
+    return any(line in rows for line in range(first, last + 1))
+
+
+def mutant_line(name: str) -> int | None:
+    """The exact line mutmut changed, from the diff it prints for that mutant."""
+    code, out = run([python(), "-m", "mutmut", "show", name], timeout=120)
+    if code != 0:
+        return None
+    line = None
+    for row in out.splitlines():
+        if row.startswith("@@"):
+            match = re.match(r"@@ -(\d+)(?:,\d+)? \+", row)
+            if match:
+                line = int(match.group(1))
+            continue
+        if line is None:
+            continue
+        if row.startswith("-"):
+            return line
+        line += 1
+    return None
+
+
+def stage_mutation() -> StageResult:
+    started = time.time()
+    floor = mutation_floor()
+    scope, base = changed_app_lines()
+    if not base:
+        return StageResult(
+            "mutation",
+            "fail",
+            time.time() - started,
+            "the base ref could not be resolved",
+            "scope: unknown. Without a base there is no changed set, and scoring the whole "
+            "repository instead would report a number that is not about this change.",
+        )
+    if not scope:
+        # Nothing to mutate is a pass by scope, and it is answered before mutmut
+        # runs: twenty seconds of mutation on a change that touched no app code
+        # would buy a number nobody asked for.
+        return StageResult(
+            "mutation",
+            "pass",
+            time.time() - started,
+            "nothing to mutate: no changed lines under app/",
+            f"scope: {base} -> no changed lines under app/\n"
+            "There is no mutation score to compute for this change. "
+            "This is a pass by scope, not by quality.",
+        )
+    shutil.rmtree(MUTATION_DIR, ignore_errors=True)
+    MUTATION_CACHE.unlink(missing_ok=True)
+
+    code, out = run(
+        [python(), "-m", "mutmut", "run", "--max-children", "4"],
+        timeout=1800,
+        extra_env={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    seconds = time.time() - started
+    if code != 0:
+        return StageResult("mutation", "fail", seconds, "mutmut itself failed", tail(out, 40))
+
+    code, listing = run([python(), "-m", "mutmut", "results", "--all", "True"], timeout=300)
+    if code != 0:
+        return StageResult(
+            "mutation", "fail", seconds, "mutmut results could not be read", tail(listing, 20)
+        )
+    mutants: list[tuple[str, str]] = []
+    for row in listing.splitlines():
+        row = row.strip()
+        if "__mutmut_" not in row or ": " not in row:
+            continue
+        name, _, status = row.partition(": ")
+        mutants.append((name, status.strip()))
+    if not mutants:
+        return StageResult("mutation", "fail", seconds, "mutmut reported no mutants at all")
+
+    chosen: list[tuple[str, str]] = []
+    outside = 0
+    for name, status in mutants:
+        span = mutant_span(name)
+        if span is None:
+            outside += 1
+            continue
+        if in_scope(scope, span):
+            chosen.append((name, status))
+        else:
+            outside += 1
+
+    scope_line = "scope: " + ", ".join(
+        f"{path} ({len(rows)} changed lines)" for path, rows in sorted(scope.items())
+    )
+    if not chosen:
+        return StageResult(
+            "mutation",
+            "pass",
+            seconds,
+            f"nothing to mutate: 0 of {len(mutants)} mutants fall on the changed lines",
+            f"{scope_line}\nbase: {base}\n"
+            "No mutant sits on a line this change wrote, so there is no score to compute. "
+            "This is a pass by scope, not by quality.",
+        )
+
+    killed = [name for name, status in chosen if status == "killed"]
+    survivors = [(name, status) for name, status in chosen if status != "killed"]
+    score = 100.0 * len(killed) / len(chosen)
+    report = [
+        scope_line,
+        f"base: {base}",
+        f"mutants: {len(chosen)} in scope, {outside} outside the change, "
+        f"{len(killed)} killed, {len(survivors)} not killed",
+        f"score: {score:.1f}% against a floor of {floor:.0f}%",
+    ]
+    for name, status in sorted(survivors):
+        where = mutant_line(name)
+        path = name.split("__mutmut_")[0].replace(".", "/")
+        report.append(
+            f"  not killed ({status}): {name}  {path}:{where}"
+            if where
+            else f"  not killed ({status}): {name}  {path}"
+        )
+    text = "\n".join(report)
+
+    if score < floor:
+        return StageResult(
+            "mutation",
+            "fail",
+            seconds,
+            f"mutation score {score:.1f}% is below the floor of {floor:.0f}% "
+            f"({len(killed)}/{len(chosen)} killed on the changed lines)",
+            text,
+        )
+    return StageResult(
+        "mutation",
+        "pass",
+        seconds,
+        f"mutation score {score:.1f}% on {len(chosen)} mutants in scope "
+        f"({len(killed)} killed, {len(survivors)} not killed)",
+        text,
+    )
+
+
 STAGES = {
     "secrets": stage_secrets,
     "lint": stage_lint,
@@ -1113,10 +1343,11 @@ STAGES = {
     "unit": stage_unit,
     "build": stage_build,
     "holdout": stage_holdout,
+    "mutation": stage_mutation,
 }
 # build runs before holdout: the build stage is what starts the container the
 # black-box acceptance suite talks to.
-ORDER = ["secrets", "lint", "types", "unit", "build", "holdout"]
+ORDER = ["secrets", "lint", "types", "unit", "mutation", "build", "holdout"]
 
 
 # --------------------------------------------------------------------------- main
