@@ -362,7 +362,7 @@ jobs:
 
       - name: Deploy it and wait until it is healthy
         env:
-          COOLIFY_URL: ${{ vars.COLLIFY_URL }}
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
         run: |
           set -euo pipefail
@@ -410,7 +410,7 @@ jobs:
 
       - name: Serve a request from its own address
         env:
-          COOLIFY_URL: ${{ vars.COLLIFY_URL }}
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
         run: |
           set -euo pipefail
