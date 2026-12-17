@@ -1,0 +1,97 @@
+name: coolify-discover
+
+# What this is for: before anything is automated against Coolify, we need to know
+# what its API actually returns for the application it already deploys - the
+# project, environment, server and destination ids, whether environment variable
+# values come back or are masked, and which field holds the image reference. This
+# workflow only reads. It creates nothing, changes nothing and deploys nothing.
+#
+# It is dispatch-only on purpose. It has to live on the default branch to be
+# dispatchable at all, which is why it arrives as its own pull request rather
+# than being run from a branch.
+#
+# What it prints: the shape of the answer. Names, ids and ports are printed;
+# values of environment variables are never printed, only whether a value came
+# back. The raw response is not uploaded as an artifact for the same reason.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coolify-discover
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: discover (read only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ask Coolify what it knows about the application
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COOLIFY_URL:-}" ] || [ -z "${COOLIFY_APP_UUID:-}" ] || [ -z "${COOLIFY_TOKEN:-}" ]; then
+            echo "::error::COOLIFY_URL, COOLIFY_APP_UUID and COOLIFY_TOKEN all have to be set for this to read anything."
+            exit 1
+          fi
+          url="${COOLIFY_URL%/}"
+          status="$(curl -sS -o app.json -w '%{http_code}' \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Accept: application/json" \
+            "$url/api/v1/applications/$COOLIFY_APP_UUID")"
+          echo "HTTP $status"
+          if [ "$status" != "200" ]; then
+            echo "::error::Coolify answered $status. The token, the URL or the app id is not usable; nothing else was attempted."
+            python -c 'import json,pathlib; d=json.loads(pathlib.Path("app.json").read_text() or "{}"); print("answer:", json.dumps(d)[:400])' || true
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          import pathlib
+
+          data = json.loads(pathlib.Path("app.json").read_text())
+          print("## What the API returns")
+          print()
+          print("top-level keys:", ", ".join(sorted(data)))
+          print()
+          wanted = [
+              "uuid", "name", "description", "fqdn",
+              "project_uuid", "environment_name", "environment_uuid",
+              "server_uuid", "destination_uuid", "destination_id",
+              "build_pack", "ports_exposes", "ports_mappings",
+              "docker_registry_image_name", "docker_registry_image_tag",
+              "dockerfile_location", "image", "git_repository", "git_branch",
+              "git_commit_sha", "health_check_path", "health_check_enabled",
+              "created_at", "updated_at",
+          ]
+          for key in wanted:
+              if key in data:
+                  print(f"- `{key}` = {data[key]!r}")
+          print()
+          envs = data.get("environment_variables") or []
+          print(f"environment_variables: {len(envs)} entries")
+          for entry in envs:
+              key = entry.get("key") or entry.get("name") or "?"
+              value = entry.get("value")
+              has_value = value not in (None, "")
+              print(f"- `{key}`: {'a value came back' if has_value else 'no value came back'}"
+                    f" (real_value field: {'present' if entry.get('real_value') not in (None, '') else 'empty'})")
+          print()
+          storages = data.get("persistent_storages") or data.get("storages") or []
+          print(f"persistent storages: {len(storages)}")
+          for item in storages:
+              print(f"- mount `{item.get('mount_path')}` -> `{item.get('host_path') or item.get('volume_name')}`")
+          PY
+          {
+            echo "### coolify discovery"
+            echo
+            echo "Read-only. Nothing created, nothing changed, nothing deployed."
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "$GITHUB_STEP_SUMMARY"
