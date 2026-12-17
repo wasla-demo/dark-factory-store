@@ -1,25 +1,22 @@
 name: refresh-pins
 
-# A pin buys determinism and freezes the data. This is the job that unfreezes it,
-# on a schedule, by opening a pull request nobody asked for and a human merges.
+# A pin buys determinism and freezes the data. This is the job that unfreezes it.
 #
-# What it does: asks each registry for the digest it serves today, compares it
-# with the pin, and when they differ, moves the pin, commits the change on a
-# branch, and opens a pull request with the old and new digests in the body. It
-# never merges, and it never touches main.
+# It does not open a pull request, and that is a decision rather than a
+# limitation. A pull request opened with the repository's own GITHUB_TOKEN does
+# not start workflows, so it would arrive with no checks and could never satisfy
+# a branch rule that requires them: the refresh would look automated and would
+# sit there unmergeable. The alternative was a second long-lived credential
+# (a PAT or a GitHub App installation token) with write access to this
+# repository, kept alive and rotated, to open a pull request a human then has to
+# approve anyway.
 #
-# The trap worth knowing before you debug this: a pull request opened with the
-# repository's own GITHUB_TOKEN does not start workflows. GitHub suppresses runs
-# for events caused by that token, so the pull request this job opens shows no
-# checks and cannot satisfy a branch rule that requires them. Two ways out:
+# So the job does the part that needs no new credential: it checks the pins on a
+# schedule, fails loudly once a pin is inside its warning window, and opens an
+# issue that names the exact command to run. An issue needs no checks and cannot
+# deadlock. The bump itself is one command, and it is in the issue.
 #
-#   1. add a PIN_REFRESH_TOKEN secret (a fine-grained PAT with contents:write and
-#      pull-requests:write on this repository) and this job uses it instead, or
-#   2. push any commit to the branch from your own account, which starts the
-#      checks the normal way.
-#
-# Until one of those exists, the pull request is still the right artefact: it
-# names the exact digests and a human can carry them over by hand.
+# What it never does: merge, push, or touch main.
 
 on:
   schedule:
@@ -29,16 +26,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  issues: write
 
 concurrency:
   group: refresh-pins
   cancel-in-progress: false
 
+env:
+  # How close to expiry counts as "do something now". The pin is 30 days by
+  # default, so a week's warning leaves time to act without being noise.
+  WARN_WITHIN_DAYS: "7"
+
 jobs:
   refresh:
-    name: resolve the newest digests and open a pull request
+    name: check the pins and open an issue when one needs attention
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -47,18 +49,24 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Resolve every pin
+      - name: Fail loudly when a pin is inside its warning window
+        run: |
+          set -euo pipefail
+          # This is the loud part: a pin that expires inside the window turns the
+          # scheduled run red, with the command to fix it in the log.
+          python .gates/pins.py check --warn-within-days "$WARN_WITHIN_DAYS"
+
+      - name: Ask the registries what they serve today
         id: resolve
         run: |
           set -euo pipefail
-          python .gates/pins.py check || echo "::warning::a pin is already expired or inconsistent"
           names="$(python - <<'PY'
           import json, pathlib
           data = json.loads(pathlib.Path(".gates/pins.json").read_text())
           print(" ".join(pin["name"] for pin in data["pins"]))
           PY
           )"
-          changed=""
+          behind=""
           for name in $names; do
             before="$(python .gates/pins.py resolve --name "$name" --json)"
             current="$(printf '%s' "$before" | python -c 'import json,sys; print(json.load(sys.stdin)["current"])')"
@@ -67,62 +75,64 @@ jobs:
               echo "$name is current at $current"
               continue
             fi
-            echo "$name moves $current -> $newest"
-            python .gates/pins.py bump --name "$name" --digest "$newest"
-            changed="$changed$name $current -> $newest\n"
+            echo "$name is behind: $current -> $newest"
+            behind="${behind}${name}"$'\n'
+            printf '%s %s %s\n' "$name" "$current" "$newest" >> behind.txt
           done
-          if [ -z "$changed" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "nothing to refresh"
+          if [ -n "$behind" ]; then
+            echo "behind=true" >> "$GITHUB_OUTPUT"
           else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            printf '%b' "$changed" > refresh-summary.txt
+            echo "behind=false" >> "$GITHUB_OUTPUT"
+            echo "every pin matches what the registry serves"
           fi
 
-      - name: Open the pull request
-        if: steps.resolve.outputs.changed == 'true'
+      - name: Open an issue that names the exact command
+        if: steps.resolve.outputs.behind == 'true'
         env:
-          GH_TOKEN: ${{ secrets.PIN_REFRESH_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          branch="pins/refresh-$(date -u +%Y%m%d)"
-          git config user.name "pins bot"
-          git config user.email "pins@users.noreply.github.com"
-          git checkout -b "$branch"
-          # Only the pin file. The workflows read the digest at run time, so there
-          # is nothing else to rewrite - and a branch that touched .github/workflows
-          # could not be pushed by a token without the workflows permission anyway.
-          git add .gates/pins.json
-          if git diff --cached --quiet; then
-            echo "the pin file did not change after all; nothing to open"
-            exit 0
-          fi
-          git commit -m "pins: move to the digests the registries serve today"
-          # The checkout keeps no credentials (persist-credentials: false), so the
-          # push gets its credential from an askpass helper that is written for this
-          # one command and never stored in .git/config. The token is not in the
-          # command line either.
-          askpass="$(mktemp)"
-          printf '#!/bin/sh\nprintf "%%s\\n" "$GH_TOKEN"\n' > "$askpass"
-          chmod +x "$askpass"
-          GIT_ASKPASS="$askpass" git push -u "https://x-access-token@github.com/$REPO.git" "$branch"
-          rm -f "$askpass"
           {
-            echo "A scheduled run found a pin that is behind the registry."
+            echo "The scheduled pin check found a pin that the registry has moved past."
             echo
             echo '```'
-            cat refresh-summary.txt
+            cat behind.txt
             echo '```'
             echo
-            echo "Each pin keeps its own expiry: moving one resets it to today plus its"
-            echo "validity window, so the next expiry is a date somebody chose rather than"
-            echo "a date that drifted."
+            echo "## The command"
             echo
-            echo "If this pull request shows no checks, it was opened with GITHUB_TOKEN,"
-            echo "which does not start workflows. Push any commit to the branch from your"
-            echo "own account, or add a PIN_REFRESH_TOKEN secret and re-run the job."
-          } > body.md
-          gh pr create --base main --head "$branch" \
-            --title "pins: move to the digests the registries serve today" \
-            --body-file body.md
+            echo '```'
+            while read -r name _ _; do
+              [ -n "$name" ] && echo "python .gates/pins.py bump --name $name"
+            done < behind.txt
+            echo '```'
+            echo
+            echo "Then open a pull request with the changed \`.gates/pins.json\`. The bump resets"
+            echo "each pin's expiry to today plus its validity window, so the next expiry is a"
+            echo "date somebody chose rather than a date that drifted."
+            echo
+            echo "Run: $RUN_URL"
+          } > issue.md
+          existing="$(gh issue list --repo "$REPO" --state open --search 'pins: a registry has moved past a pin' --json number --jq '.[0].number' || true)"
+          if [ -n "$existing" ] && [ "$existing" != "null" ]; then
+            gh issue comment "$existing" --repo "$REPO" --body-file issue.md
+            echo "commented on the open issue: #$existing"
+          else
+            gh issue create --repo "$REPO" \
+              --title "pins: a registry has moved past a pin" \
+              --body-file issue.md
+          fi
+
+      - name: Say what happened
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### refresh-pins"
+            echo
+            echo "This job checks and reports. It never pushes and never opens a pull request:"
+            echo "a pull request opened with the repository token would arrive with no checks."
+            echo "A pin inside its ${WARN_WITHIN_DAYS}-day window fails this run on purpose."
+          } >> "$GITHUB_STEP_SUMMARY"

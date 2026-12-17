@@ -148,3 +148,30 @@ def test_a_host_off_the_allowlist_is_refused_before_any_connection() -> None:
 
 def test_the_allowed_hosts_are_the_two_registries() -> None:
     assert pins.ALLOWED_HOSTS == frozenset({"public.ecr.aws", "hub.docker.com"})
+
+
+def test_a_pin_inside_the_warning_window_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scheduled job has to fail while there is still time to act."""
+    monkeypatch.setattr(pins, "ROOT", tmp_path)
+    problems = pins.check(
+        pin_file(tmp_path, expires="2026-12-20"),
+        today=dt.date(2026, 12, 17),
+        warn_within_days=7,
+    )
+    assert problems
+    assert "warning window" in problems[0]
+    assert "3 day(s)" in problems[0]
+
+
+def test_a_pin_outside_the_warning_window_is_not_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pins, "ROOT", tmp_path)
+    problems = pins.check(
+        pin_file(tmp_path, expires="2027-01-15"),
+        today=dt.date(2026, 12, 17),
+        warn_within_days=7,
+    )
+    assert problems == []
