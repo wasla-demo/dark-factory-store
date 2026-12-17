@@ -5,3 +5,4 @@ httpx==0.28.1
 ruff==0.8.4
 mypy==1.14.0
 defusedxml==0.7.1
+mutmut==3.10.0
