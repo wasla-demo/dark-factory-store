@@ -83,15 +83,31 @@ jobs:
         if: steps.resolve.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.PIN_REFRESH_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           branch="pins/refresh-$(date -u +%Y%m%d)"
           git config user.name "pins bot"
           git config user.email "pins@users.noreply.github.com"
           git checkout -b "$branch"
-          git add .gates/pins.json .github/workflows
+          # Only the pin file. The workflows read the digest at run time, so there
+          # is nothing else to rewrite - and a branch that touched .github/workflows
+          # could not be pushed by a token without the workflows permission anyway.
+          git add .gates/pins.json
+          if git diff --cached --quiet; then
+            echo "the pin file did not change after all; nothing to open"
+            exit 0
+          fi
           git commit -m "pins: move to the digests the registries serve today"
-          git push -u origin "$branch"
+          # The checkout keeps no credentials (persist-credentials: false), so the
+          # push gets its credential from an askpass helper that is written for this
+          # one command and never stored in .git/config. The token is not in the
+          # command line either.
+          askpass="$(mktemp)"
+          printf '#!/bin/sh\nprintf "%%s\\n" "$GH_TOKEN"\n' > "$askpass"
+          chmod +x "$askpass"
+          GIT_ASKPASS="$askpass" git push -u "https://x-access-token@github.com/$REPO.git" "$branch"
+          rm -f "$askpass"
           {
             echo "A scheduled run found a pin that is behind the registry."
             echo
