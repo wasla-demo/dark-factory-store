@@ -101,8 +101,13 @@ def _files_holding(digest: str) -> list[str]:
     return hits
 
 
-def check(payload: dict, today: dt.date | None = None) -> list[str]:
-    """Every reason this pin file is not acceptable right now."""
+def check(payload: dict, today: dt.date | None = None, warn_within_days: int = 0) -> list[str]:
+    """Every reason this pin file is not acceptable right now.
+
+    `warn_within_days` turns the days before an expiry into a problem too. The
+    scheduled job uses it to fail while there is still time to act, instead of
+    waiting for the morning the gate turns red on a push.
+    """
     today = today or dt.date.today()
     problems: list[str] = []
     seen: set[str] = set()
@@ -121,6 +126,14 @@ def check(payload: dict, today: dt.date | None = None) -> list[str]:
         if not str(pin.get("image", "")).strip():
             problems.append(f"{name}: no image, so there is nothing to resolve or to deploy")
         expires = expiry(pin)
+        days_left = (expires - today).days
+        if warn_within_days and 0 <= days_left <= warn_within_days:
+            problems.append(
+                f"{name}: expires on {expires.isoformat()}, in {days_left} day(s). "
+                f"Inside the {warn_within_days}-day warning window: run "
+                f"`python .gates/pins.py bump --name {name}` and open a pull request with the "
+                "result, before the gate starts failing on every push."
+            )
         if today > expires:
             days = (today - expires).days
             problems.append(
@@ -261,7 +274,13 @@ def bump(payload: dict, name: str, digest: str, today: dt.date | None = None) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned digests with an expiry")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check", help="fail when a pin is expired or the file disagrees")
+    check_parser = sub.add_parser("check", help="fail when a pin is expired or the file disagrees")
+    check_parser.add_argument(
+        "--warn-within-days",
+        type=int,
+        default=0,
+        help="also treat a pin that expires within this many days as a problem",
+    )
     value_parser = sub.add_parser("value", help="print image@digest for a pin, for a workflow")
     value_parser.add_argument("--name", required=True)
     resolve_parser = sub.add_parser("resolve", help="print the digest the registry serves now")
@@ -275,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload = load()
         if args.command == "check":
-            problems = check(payload)
+            problems = check(payload, warn_within_days=args.warn_within_days)
             for problem in problems:
                 print(f"PIN {problem}", file=sys.stderr)
             if problems:
