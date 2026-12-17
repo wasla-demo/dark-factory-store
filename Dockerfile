@@ -8,14 +8,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv
 
-# pip itself is the one tool in this image that does not come from the lock file:
-# the base image ships its own copy. It is upgraded here at a pinned version for
-# the same reason everything else is pinned. Left alone, the copy in the base is
-# whatever the image was built with, which is what the image scan keeps reporting
-# and what nobody can fix from this repository; left unpinned, every build would
-# install a different pip and the report would change on a day nothing here did.
-# 26.3.1 is the release published when this line was written, 2026-12-17.
-RUN pip install --no-cache-dir --upgrade "pip==26.3.1"
+# pip and setuptools are the two tools in this image that do not come from the lock
+# file: the base image ships its own copies. They are upgraded here at pinned
+# versions, for the same reason everything else is pinned. Left alone, the copies
+# in the base are whatever the image was built with, and the image scan reports
+# them: setuptools 70.3.0 in this base carries CVE-2025-47273, which the scan
+# grades high because a fix is published (78.1.1), and a high finding in our own
+# language packages blocks rather than warns. Left unpinned, every build would
+# install a different pair and the report would change on a day nothing here did.
+# The versions are the releases published when this line was written, 2026-12-17.
+RUN pip install --no-cache-dir --upgrade "pip==26.3.1" "setuptools==84.2.1"
 
 # Every package, including the transitive ones, comes from the lock file with the
 # hash it was resolved to. --require-hashes makes pip refuse anything that does
