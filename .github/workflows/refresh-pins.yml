@@ -1,0 +1,111 @@
+name: refresh-pins
+
+# A pin buys determinism and freezes the data. This is the job that unfreezes it,
+# on a schedule, by opening a pull request nobody asked for and a human merges.
+#
+# What it does: asks each registry for the digest it serves today, compares it
+# with the pin, and when they differ, moves the pin, commits the change on a
+# branch, and opens a pull request with the old and new digests in the body. It
+# never merges, and it never touches main.
+#
+# The trap worth knowing before you debug this: a pull request opened with the
+# repository's own GITHUB_TOKEN does not start workflows. GitHub suppresses runs
+# for events caused by that token, so the pull request this job opens shows no
+# checks and cannot satisfy a branch rule that requires them. Two ways out:
+#
+#   1. add a PIN_REFRESH_TOKEN secret (a fine-grained PAT with contents:write and
+#      pull-requests:write on this repository) and this job uses it instead, or
+#   2. push any commit to the branch from your own account, which starts the
+#      checks the normal way.
+#
+# Until one of those exists, the pull request is still the right artefact: it
+# names the exact digests and a human can carry them over by hand.
+
+on:
+  schedule:
+    # Mondays, 06:17 UTC. Not on the hour: everything else in the world runs on
+    # the hour and the registries are busiest then.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-pins
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: resolve the newest digests and open a pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main
+
+      - name: Resolve every pin
+        id: resolve
+        run: |
+          set -euo pipefail
+          python .gates/pins.py check || echo "::warning::a pin is already expired or inconsistent"
+          names="$(python - <<'PY'
+          import json, pathlib
+          data = json.loads(pathlib.Path(".gates/pins.json").read_text())
+          print(" ".join(pin["name"] for pin in data["pins"]))
+          PY
+          )"
+          changed=""
+          for name in $names; do
+            before="$(python .gates/pins.py resolve --name "$name" --json)"
+            current="$(printf '%s' "$before" | python -c 'import json,sys; print(json.load(sys.stdin)["current"])')"
+            newest="$(printf '%s' "$before" | python -c 'import json,sys; print(json.load(sys.stdin)["newest"])')"
+            if [ "$current" = "$newest" ]; then
+              echo "$name is current at $current"
+              continue
+            fi
+            echo "$name moves $current -> $newest"
+            python .gates/pins.py bump --name "$name" --digest "$newest"
+            changed="$changed$name $current -> $newest\n"
+          done
+          if [ -z "$changed" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "nothing to refresh"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            printf '%b' "$changed" > refresh-summary.txt
+          fi
+
+      - name: Open the pull request
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PIN_REFRESH_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          branch="pins/refresh-$(date -u +%Y%m%d)"
+          git config user.name "pins bot"
+          git config user.email "pins@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add .gates/pins.json .github/workflows
+          git commit -m "pins: move to the digests the registries serve today"
+          git push -u origin "$branch"
+          {
+            echo "A scheduled run found a pin that is behind the registry."
+            echo
+            echo '```'
+            cat refresh-summary.txt
+            echo '```'
+            echo
+            echo "Each pin keeps its own expiry: moving one resets it to today plus its"
+            echo "validity window, so the next expiry is a date somebody chose rather than"
+            echo "a date that drifted."
+            echo
+            echo "If this pull request shows no checks, it was opened with GITHUB_TOKEN,"
+            echo "which does not start workflows. Push any commit to the branch from your"
+            echo "own account, or add a PIN_REFRESH_TOKEN secret and re-run the job."
+          } > body.md
+          gh pr create --base main --head "$branch" \
+            --title "pins: move to the digests the registries serve today" \
+            --body-file body.md
