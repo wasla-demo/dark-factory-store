@@ -296,7 +296,7 @@ jobs:
           url="${COOLIFY_URL%/}"
           owner="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           name="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/$owner/$name@sha256"
+          image="ghcr.io/$owner/$name"
           hex="${IMAGE_DIGEST#sha256:}"
           curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
             "$url/api/v1/applications" -o apps.json
@@ -329,9 +329,14 @@ jobs:
           # resource so the image's healthcheck is what decides: the slim base
           # image ships no curl, and a health check that fails because a tool is
           # missing is a false alarm, not a finding.
+          # Coolify stores a digest in the tag field as sha256-<hex>, and its own
+          # documentation says exactly that: "Docker Image Tag or Hash contains
+          # the selected tag or a digest stored as sha256-<64-character-digest>".
+          # A bare hash is a tag that does not exist, and an @sha256 suffix on the
+          # name is not the form it composes, so the pull finds nothing.
           print(json.dumps({
               "docker_registry_image_name": sys.argv[1],
-              "docker_registry_image_tag": sys.argv[2],
+              "docker_registry_image_tag": "sha256-" + sys.argv[2],
               "health_check_enabled": False,
           }))
           PY
