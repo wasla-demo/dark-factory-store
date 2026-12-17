@@ -1,8 +1,12 @@
 # Who has to review a change to the gate.
 #
-# These three paths are the gate: what it checks (.gates/), what runs it
-# (.github/workflows/) and who is trusted to change either (this file). They are
-# the same three paths the gates workflow refuses to let through unlabelled.
+# These paths are the gate: what it checks (.gates/), what runs it
+# (.github/workflows/), the scanner rules it runs (.semgrep/), the tools those
+# scanners are (pyproject.toml, requirements-dev.txt), what the image build is
+# allowed to see (.dockerignore), and who is trusted to change any of it (this
+# file). They are exactly the paths the gates workflow refuses to let through
+# unlabelled: if the two lists ever disagree, a file can be protected by one and
+# not the other.
 #
 # Both accounts are listed on purpose. GitHub never lets the author of a pull
 # request approve it, so with one account here the branch rule "Require review
@@ -14,6 +18,10 @@
 # has that branch rule, which it does as of 2026-12-17. docs/security-model.md
 # records what was missing before that date and why the rule was off.
 
-/.gates/            @wasla-demo @qbizns
-/.github/workflows/ @wasla-demo @qbizns
-/CODEOWNERS         @wasla-demo @qbizns
+/.gates/              @wasla-demo @qbizns
+/.github/workflows/   @wasla-demo @qbizns
+/.semgrep/            @wasla-demo @qbizns
+/CODEOWNERS           @wasla-demo @qbizns
+/pyproject.toml       @wasla-demo @qbizns
+/requirements-dev.txt @wasla-demo @qbizns
+/.dockerignore        @wasla-demo @qbizns
