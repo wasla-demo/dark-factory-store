@@ -1,0 +1,198 @@
+name: coolify-digest-app
+
+# Creates the Docker Image application that will run the attested digest, and
+# nothing else. It never touches a domain: the resource is created, deployed and
+# reported on its own container address, and the existing git-based application
+# keeps the domain and stays the rollback path until a human moves it.
+#
+# Dispatch-only, and it takes the ids as inputs rather than guessing them: the
+# discovery workflow prints the project, environment, server and destination
+# uuids, and this call is written from what the API actually returned.
+#
+# It is idempotent in the way that matters: if an application with the requested
+# name already exists, it reports that application and creates nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_uuid:
+        description: "project uuid (from coolify-discover)"
+        required: true
+      server_uuid:
+        description: "server uuid (from coolify-discover)"
+        required: true
+      environment_name:
+        description: "environment name (from coolify-discover)"
+        required: true
+      destination_uuid:
+        description: "destination uuid (from coolify-discover)"
+        required: true
+      image_digest:
+        description: "the sha256: digest the attest job produced on main"
+        required: true
+      name:
+        description: "name for the new resource"
+        required: false
+        default: "dark-factory-store-digest"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coolify-digest-app
+  cancel-in-progress: false
+
+jobs:
+  create:
+    name: create (docker image)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Create the resource, or report the one that already exists
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          PROJECT_UUID: ${{ inputs.project_uuid }}
+          SERVER_UUID: ${{ inputs.server_uuid }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          DESTINATION_UUID: ${{ inputs.destination_uuid }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          APP_NAME: ${{ inputs.name }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          case "$IMAGE_DIGEST" in
+            sha256:*) ;;
+            *) echo "::error::image_digest must be a sha256: digest, got '$IMAGE_DIGEST'"; exit 1 ;;
+          esac
+          # Look before creating: a second resource with the same name is how you
+          # end up with two things claiming to be the app.
+          curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/applications" -o apps.json
+          existing="$(python - "$APP_NAME" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          wanted = sys.argv[1]
+          data = json.loads(pathlib.Path("apps.json").read_text())
+          apps = data if isinstance(data, list) else data.get("data") or []
+          for app in apps:
+              if app.get("name") == wanted:
+                  print(app.get("uuid"))
+                  break
+          PY
+          )"
+          if [ -n "$existing" ]; then
+            echo "an application named $APP_NAME already exists: $existing"
+            echo "### existing resource" >> "$GITHUB_STEP_SUMMARY"
+            echo "uuid: $existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          body="$(python - <<'PY'
+          import json
+          import os
+
+          print(json.dumps({
+              "project_uuid": os.environ["PROJECT_UUID"],
+              "server_uuid": os.environ["SERVER_UUID"],
+              "environment_name": os.environ["ENVIRONMENT_NAME"],
+              "destination_uuid": os.environ["DESTINATION_UUID"],
+              "name": os.environ["APP_NAME"],
+              "description": "Runs the image digest CI attested. Created by coolify-digest-app.yml.",
+              "docker_registry_image_name": "ghcr.io/wasla-demo/dark-factory-store",
+              "docker_registry_image_tag": os.environ["IMAGE_DIGEST"],
+              "ports_exposes": "8000",
+              "health_check_enabled": True,
+              "health_check_path": "/health",
+              "health_check_port": "8000",
+              "health_check_scheme": "http",
+              "health_check_method": "GET",
+              "health_check_return_code": 200,
+              "health_check_interval": 10,
+              "health_check_timeout": 5,
+              "health_check_retries": 10,
+              "instant_deploy": False,
+          }))
+          PY
+          )"
+          status="$(printf '%s' "$body" | curl -sS -o created.json -w '%{http_code}' \
+            -X POST -H "Authorization: Bearer $COOLIFY_TOKEN" \
+            -H "Content-Type: application/json" -H "Accept: application/json" \
+            --data-binary @- "$url/api/v1/applications/dockerimage")"
+          echo "create: HTTP $status"
+          if [ "$status" != "201" ] && [ "$status" != "200" ]; then
+            echo "::error::Coolify refused the create call with $status. Nothing was created."
+            head -c 600 created.json || true
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          import pathlib
+          import os
+
+          data = json.loads(pathlib.Path("created.json").read_text())
+          uuid = data.get("uuid")
+          print(f"created application uuid: {uuid}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("### created resource\n\n")
+              summary.write(f"- name: {os.environ['APP_NAME']}\n")
+              summary.write(f"- uuid: {uuid}\n")
+              summary.write(f"- image: ghcr.io/wasla-demo/dark-factory-store@{os.environ['IMAGE_DIGEST']}\n")
+              summary.write("- no domain: the existing application keeps it\n")
+          with open("uuid.txt", "w", encoding="utf-8") as handle:
+              handle.write(str(uuid))
+          PY
+
+      - name: Deploy it once and report what happens
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          uuid="$(cat uuid.txt 2>/dev/null || true)"
+          if [ -z "$uuid" ]; then
+            echo "nothing was created in this run, so there is nothing to deploy"
+            exit 0
+          fi
+          status="$(curl -sS -o deploy.json -w '%{http_code}' \
+            -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/deploy?uuid=$uuid&force=false")"
+          echo "deploy: HTTP $status"
+          head -c 400 deploy.json || true
+          echo
+          # Report the state, do not declare success: the health of the container
+          # is what decides that, and it is read in the next step.
+          echo "### deploy requested" >> "$GITHUB_STEP_SUMMARY"
+          echo "uuid: $uuid, HTTP $status" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Read back what Coolify says about it
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="${COOLIFY_URL%/}"
+          uuid="$(cat uuid.txt 2>/dev/null || true)"
+          if [ -z "$uuid" ]; then
+            exit 0
+          fi
+          curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+            "$url/api/v1/applications/$uuid" -o app.json
+          python - <<'PY'
+          import json
+          import pathlib
+          import os
+
+          data = json.loads(pathlib.Path("app.json").read_text())
+          for key in ("uuid", "name", "fqdn", "ports_exposes", "docker_registry_image_name",
+                      "docker_registry_image_tag", "health_check_path", "health_check_enabled",
+                      "status", "container_present"):
+              print(f"- {key} = {data.get(key)!r}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n### what Coolify says about it now\n\n")
+              summary.write(f"- status: {data.get('status')!r}\n")
+              summary.write(f"- container_present: {data.get('container_present')!r}\n")
+              summary.write(f"- image tag field: {data.get('docker_registry_image_tag')!r}\n")
+          PY
