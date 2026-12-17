@@ -1,0 +1,30 @@
+# What the image build does not need to see.
+#
+# The Dockerfile copies two things: the requirements files and app/. Everything
+# here is either version control, the gate's own machinery, or something a test
+# run left behind. Keeping the build context small is not only speed: the context
+# is what gets sent to the builder, and the private acceptance suite lives in
+# .holdout during a gate run.
+.git
+.github
+.gates
+.holdout
+.gitignore
+tests
+docs
+demo
+scripts
+mutants
+.mypy_cache
+.ruff_cache
+.pytest_cache
+__pycache__
+*.pyc
+.venv
+venv
+node_modules
+*.tar
+*.tar.gz
+*.db
+*.sqlite
+store.db
