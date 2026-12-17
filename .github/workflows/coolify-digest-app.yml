@@ -115,7 +115,7 @@ jobs:
               "docker_registry_image_name": "ghcr.io/wasla-demo/dark-factory-store@sha256",
               "docker_registry_image_tag": os.environ["IMAGE_DIGEST"].split(":", 1)[1],
               "ports_exposes": "8000",
-              "health_check_enabled": True,
+              "health_check_enabled": False,
               "health_check_path": "/health",
               "health_check_port": "8000",
               "health_check_scheme": "http",
