@@ -588,6 +588,22 @@ jobs:
   #    rules, the policy thresholds and the suppressions, and exits non-zero only
   #    when something is a block. Warnings are printed as check annotations and
   #    land on the pull request without failing it.
+  # Every digest this gate pins has a day it stops being acceptable. A pin with
+  # no expiry is a pin nobody looks at again: the scanners stay deterministic and
+  # the vulnerability database silently stops seeing the CVEs published after the
+  # day it was frozen. This job is the thing that notices.
+  pins:
+    name: pins (expiry)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Every pinned digest must still be acceptable
+        run: python .gates/pins.py check
+
   policy:
     name: policy (pass, warn, block)
     needs: [secrets, secrets-verified, code, deps, image, workflows]
