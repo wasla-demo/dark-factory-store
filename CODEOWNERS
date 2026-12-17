@@ -4,14 +4,16 @@
 # (.github/workflows/) and who is trusted to change either (this file). They are
 # the same three paths the gates workflow refuses to let through unlabelled.
 #
-# Read this before relying on it: a CODEOWNERS file is not a control on its own.
-# It takes effect only when main has the branch rule "Require review from Code
-# Owners", and on this repository that rule is off on purpose. GitHub never lets
-# the author of a pull request approve it, this repository has one account with
-# write access, so switching the rule on today would block every pull request
-# forever, the owner's own included. docs/security-model.md says what has to
-# exist first.
+# Both accounts are listed on purpose. GitHub never lets the author of a pull
+# request approve it, so with one account here the branch rule "Require review
+# from Code Owners" would block every gate change forever, the owner's own
+# included. With two, a change made by one needs the other's review, and there
+# is no way for a single account to wave its own change through.
+#
+# A CODEOWNERS file is not a control on its own: it takes effect only when main
+# has that branch rule, which it does as of 2026-12-17. docs/security-model.md
+# records what was missing before that date and why the rule was off.
 
-/.gates/            @wasla-demo
-/.github/workflows/ @wasla-demo
-/CODEOWNERS         @wasla-demo
+/.gates/            @wasla-demo @qbizns
+/.github/workflows/ @wasla-demo @qbizns
+/CODEOWNERS         @wasla-demo @qbizns
