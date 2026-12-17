@@ -36,7 +36,8 @@ name: gates
 #   * a new push to the same branch cancels the run in flight
 #
 # Changing the gate itself needs a human: this workflow fails any pull request
-# that touches .gates/, .github/workflows/ or CODEOWNERS, unless the pull request
+# that touches .gates/, .github/workflows/, .semgrep/, CODEOWNERS, pyproject.toml,
+# requirements-dev.txt or .dockerignore, unless the pull request
 # carries the label `gate-change-approved`, which only someone with write access
 # can add.
 #
@@ -116,7 +117,7 @@ jobs:
           set -euo pipefail
           base="origin/$BASE_REF"
           git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
-          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows CODEOWNERS)"
+          changed="$(git diff --name-only "$base...HEAD" -- .gates .github/workflows .semgrep CODEOWNERS pyproject.toml requirements-dev.txt .dockerignore)"
           if [ -z "$changed" ]; then
             echo "gate files untouched by this pull request"
             exit 0

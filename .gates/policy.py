@@ -237,8 +237,28 @@ def load_suppressions(policy: dict, path: Path = SUPPRESSIONS_PATH) -> dict[str,
     return clean
 
 
+def _read_report(path: Path, tool: str):
+    """The report, or a hard stop when it is not there.
+
+    A scanner that produced no report is not a scanner that found nothing. Once
+    the file is missing the two look identical, and the difference is the whole
+    point of a gate, so a missing report stops the decision instead of quietly
+    contributing zero findings.
+    """
+    if not path.exists():
+        raise PolicyError(
+            f"{tool}: no report at {path}. The scanner did not run, or its output was "
+            "not collected, so this run cannot decide. Failing instead of passing on a "
+            "partial scan."
+        )
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PolicyError(f"{tool}: the report at {path} is not valid JSON: {exc}") from exc
+
+
 def normalise_gitleaks(path: Path) -> list[dict]:
-    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    rows = _read_report(path, "gitleaks")
     findings = []
     for row in rows if isinstance(rows, list) else []:
         rule = str(row.get("RuleID") or "unknown")
@@ -263,7 +283,7 @@ def normalise_gitleaks(path: Path) -> list[dict]:
 
 
 def normalise_semgrep(path: Path) -> list[dict]:
-    raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    raw = _read_report(path, "semgrep")
     findings = []
     for row in raw.get("results") or []:
         extra = row.get("extra") or {}
@@ -334,7 +354,7 @@ def result_class(result: dict) -> str:
 
 
 def normalise_trivy(path: Path, tool: str = "trivy") -> list[dict]:
-    raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    raw = _read_report(path, tool)
     findings = []
     for result in raw.get("Results") or []:
         target = str(result.get("Target") or "")
@@ -424,7 +444,7 @@ def normalise_zizmor(path: Path) -> list[dict]:
     annotation. An ignored finding is one the workflow or the repository already
     told zizmor to skip, so it is not a finding for this layer either.
     """
-    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    rows = _read_report(path, "zizmor")
     findings = []
     for row in rows if isinstance(rows, list) else []:
         if row.get("ignored"):
@@ -466,7 +486,7 @@ def normalise_actionlint(path: Path, policy: dict) -> list[dict]:
     at, read from the tree, so moving the workflow around does not change the
     fingerprint.
     """
-    rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    rows = _read_report(path, "actionlint")
     findings = []
     for row in rows if isinstance(rows, list) else []:
         kind = str(row.get("kind") or "unknown")
@@ -502,7 +522,11 @@ def normalise_trufflehog(path: Path) -> list[dict]:
     """
     findings = []
     if not path.exists():
-        return findings
+        raise PolicyError(
+            "trufflehog: no report at "
+            f"{path}. The scanner did not run, or its output was not collected, so this "
+            "run cannot decide. Failing instead of passing on a partial scan."
+        )
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:

@@ -70,10 +70,10 @@ env:
   ACTIONLINT_IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   # The vulnerability database is fetched data, and it moves: three runs of the
   # same image against a floating database reported three different CVE sets, so
-  # suppressions could never settle. This is pinned by digest, not by the ":2"
-  # tag. It is the trivy-db build published 2026-12-16T14:03:48Z, served
-  # anonymously from the public ECR mirror of aquasec/trivy-db.
-  TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db@sha256:c0cb1444c1f9f567dd90affaabe9615b542c52d3b4a301b13ad9e82b3b3ca860
+  # suppressions could never settle. The database is pinned by digest, and the
+  # digest lives in .gates/pins.json and nowhere else: each job that runs trivy
+  # reads it at run time with `python .gates/pins.py value --name trivy-db`, so
+  # moving the pin is a one-file change and there is no second copy to forget.
   RESULTS: security-results
 
 jobs:
@@ -322,6 +322,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read the pinned vulnerability database digest
+        # The digest is not written in this file. It comes from .gates/pins.json,
+        # which is the single source, so a bumped pin needs no edit here.
+        run: |
+          set -euo pipefail
+          value="$(python3 .gates/pins.py value --name trivy-db)"
+          echo "TRIVY_DB_REPOSITORY=$value" >> "$GITHUB_ENV"
+          echo "pinned vulnerability database: $value"
+
       - name: Log in to Docker Hub when a token is configured
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -403,6 +412,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Read the pinned vulnerability database digest
+        # The digest is not written in this file. It comes from .gates/pins.json,
+        # which is the single source, so a bumped pin needs no edit here.
+        run: |
+          set -euo pipefail
+          value="$(python3 .gates/pins.py value --name trivy-db)"
+          echo "TRIVY_DB_REPOSITORY=$value" >> "$GITHUB_ENV"
+          echo "pinned vulnerability database: $value"
 
       - name: Log in to Docker Hub when a token is configured
         env:
@@ -614,6 +632,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Refuse to decide unless every scanner job succeeded
+        # The policy layer judges the output of six scanners. A job that failed,
+        # was cancelled or never ran leaves no report, and no report reads exactly
+        # like "found nothing". So the decision job refuses to decide at all
+        # unless all six finished green.
+        env:
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          TRUFFLEHOG_RESULT: ${{ needs.secrets-verified.result }}
+          CODE_RESULT: ${{ needs.code.result }}
+          DEPS_RESULT: ${{ needs.deps.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+          WORKFLOWS_RESULT: ${{ needs.workflows.result }}
+        run: |
+          set -euo pipefail
+          failed=""
+          for pair in \
+            "secrets:$SECRETS_RESULT" \
+            "secrets-verified:$TRUFFLEHOG_RESULT" \
+            "code:$CODE_RESULT" \
+            "deps:$DEPS_RESULT" \
+            "image:$IMAGE_RESULT" \
+            "workflows:$WORKFLOWS_RESULT"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$name: $result"
+            if [ "$result" != "success" ]; then
+              failed="$failed $name($result)"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::a scanner job did not succeed:$failed. The policy layer will not decide on a partial scan."
+            exit 1
+          fi
 
       - name: Collect the scanner output
         continue-on-error: true

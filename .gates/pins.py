@@ -6,9 +6,14 @@ risk, because a database frozen in December cannot see the CVE published in
 January, and nothing about a green run says so.
 
 So every pin carries two dates: the day it was pinned, and the day it expires.
-`check` fails when a pin is past its expiry or when the file no longer holds the
-digest the pin file claims. `resolve` asks the registry what the newest digest
-is. `bump` moves a pin forward and rewrites both the pin file and the workflow.
+This file is the only place a pinned digest is written. The workflows do not
+carry a copy: they read the value at run time with `value`, which prints
+`image@digest` for one pin. A second copy is a second thing to forget.
+
+`check` fails when a pin is past its expiry, when its digest is not a digest, or
+when some other file in the tree still writes that digest out. `resolve` asks the
+registry what the newest digest is. `bump` moves a pin forward and rewrites the
+pin file, and nothing else.
 
 The refresh job that calls this cannot approve anything: it opens a pull request,
 and a human merges it. That is the point of the two dates.
@@ -70,24 +75,51 @@ def expiry(pin: dict) -> dt.date:
         raise PinError(f"pin {pin.get('name', '?')} has no usable expires_on: {exc}") from exc
 
 
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+# Where a second copy would hide: the workflows, and anything else a scanner reads.
+PINNED_TREES = (".github/workflows", ".gates")
+
+
+def _files_holding(digest: str) -> list[str]:
+    """Files under the pinned trees that still write this digest out."""
+    hits: list[str] = []
+    for tree in PINNED_TREES:
+        base = ROOT / tree
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix not in {".yml", ".yaml", ".py", ".json"}:
+                continue
+            if path.resolve() == PIN_FILE.resolve():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if digest in text:
+                hits.append(str(path.relative_to(ROOT)))
+    return hits
+
+
 def check(payload: dict, today: dt.date | None = None) -> list[str]:
     """Every reason this pin file is not acceptable right now."""
     today = today or dt.date.today()
     problems: list[str] = []
+    seen: set[str] = set()
     for pin in payload["pins"]:
         name = str(pin.get("name", "?"))
-        path = ROOT / str(pin.get("file", ""))
+        if name in seen:
+            problems.append(f"{name}: two pins share this name")
+        seen.add(name)
         digest = str(pin.get("digest", ""))
-        variable = str(pin.get("variable", ""))
-        if not path.exists():
-            problems.append(f"{name}: {pin.get('file')} does not exist")
-            continue
-        text = path.read_text(encoding="utf-8")
-        if not any(variable in row and digest in row for row in text.splitlines()):
+        if not DIGEST_PATTERN.match(digest):
             problems.append(
-                f"{name}: {pin.get('file')} no longer holds {digest} for {variable}. "
-                "Either the pin was changed without this file, or this file is stale."
+                f"{name}: {digest!r} is not a digest. A pin has to name the bytes it accepts, "
+                "as sha256: followed by 64 hex characters."
             )
+            continue
+        if not str(pin.get("image", "")).strip():
+            problems.append(f"{name}: no image, so there is nothing to resolve or to deploy")
         expires = expiry(pin)
         if today > expires:
             days = (today - expires).days
@@ -95,6 +127,14 @@ def check(payload: dict, today: dt.date | None = None) -> list[str]:
                 f"{name}: the pin expired on {expires.isoformat()}, {days} day(s) ago. "
                 f"Run `python .gates/pins.py bump --name {name}` or take the pull request "
                 "that refresh-pins.yml opened."
+            )
+        copies = _files_holding(digest)
+        if copies:
+            problems.append(
+                f"{name}: this digest is also written in {', '.join(copies)}. The pin file is "
+                "meant to be the only copy: a workflow that carries its own digest is a second "
+                "place to forget. Read it at run time with `python .gates/pins.py value "
+                f"--name {name}` instead."
             )
     return problems
 
@@ -190,23 +230,30 @@ def resolve(pin: dict) -> str:
     raise PinError(f"{image}: unknown registry {registry}")
 
 
+def value(pin: dict) -> str:
+    """The reference a workflow should use: image@digest, from this file only."""
+    image = str(pin["image"]).strip()
+    digest = str(pin["digest"]).strip()
+    if not DIGEST_PATTERN.match(digest):
+        raise PinError(f"{pin.get('name', '?')}: {digest!r} is not a digest")
+    return f"{image}@{digest}"
+
+
 def bump(payload: dict, name: str, digest: str, today: dt.date | None = None) -> dict:
     """Move one pin to a new digest and rewrite the file that holds it."""
     today = today or dt.date.today()
     for pin in payload["pins"]:
         if pin.get("name") != name:
             continue
-        old = str(pin.get("digest", ""))
-        path = ROOT / str(pin["file"])
-        text = path.read_text(encoding="utf-8")
-        if old and old not in text:
-            raise PinError(f"{path} does not contain {old}; refusing to rewrite blind")
-        path.write_text(text.replace(old, digest), encoding="utf-8")
+        if not DIGEST_PATTERN.match(str(digest)):
+            raise PinError(f"{digest!r} is not a digest")
         pin["digest"] = digest
         pin["pinned_on"] = today.isoformat()
         days = int(pin.get("validity_days", 30))
         pin["expires_on"] = (today + dt.timedelta(days=days)).isoformat()
-        PIN_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        (ROOT / ".gates" / "pins.json").write_text(
+            json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+        )
         return pin
     raise PinError(f"no pin named {name}")
 
@@ -215,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned digests with an expiry")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="fail when a pin is expired or the file disagrees")
+    value_parser = sub.add_parser("value", help="print image@digest for a pin, for a workflow")
+    value_parser.add_argument("--name", required=True)
     resolve_parser = sub.add_parser("resolve", help="print the digest the registry serves now")
     resolve_parser.add_argument("--name", required=True)
     resolve_parser.add_argument("--json", action="store_true")
@@ -236,6 +285,12 @@ def main(argv: list[str] | None = None) -> int:
                     f"PIN ok: {pin['name']} {str(pin['digest'])[:19]}... "
                     f"expires {pin['expires_on']}"
                 )
+            return 0
+        if args.command == "value":
+            pin = next((p for p in payload["pins"] if p.get("name") == args.name), None)
+            if pin is None:
+                raise PinError(f"no pin named {args.name}")
+            print(value(pin))
             return 0
         if args.command == "resolve":
             pin = next((p for p in payload["pins"] if p.get("name") == args.name), None)
