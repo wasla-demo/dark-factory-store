@@ -17,7 +17,7 @@
 #   * a review from a code owner: this is the rule that gives CODEOWNERS its teeth,
 #     and the reason a second account exists;
 #   * stale approvals dismissed on push, and the conversation resolved;
-#   * the six checks the two workflows report, and a branch that is up to date
+#   * the ten checks the two workflows report, and a branch that is up to date
 #     before it merges;
 #   * admins included, no force push, no deletion of the branch.
 #
@@ -34,7 +34,7 @@ BRANCH="${BRANCH:-main}"
 # from the checks list with their spaces and parentheses intact: a required check
 # whose name does not match a job exactly is a check that never reports, and a
 # required check that never reports blocks the branch forever.
-CONTEXTS_JSON='["gates", "code (semgrep)", "dependencies (trivy)", "secrets (gitleaks)", "policy (pass, warn, block)", "publish findings (SARIF)"]'
+CONTEXTS_JSON='["gates", "code (semgrep)", "dependencies (trivy)", "image (trivy)", "secrets (gitleaks)", "secrets-verified (trufflehog)", "workflows (zizmor, actionlint)", "pins (expiry)", "policy (pass, warn, block)", "publish findings (SARIF)"]'
 
 protection_body() {
   python3 - "$CONTEXTS_JSON" <<'PY'
@@ -93,11 +93,11 @@ PY
 echo "protecting $OWNER/$STORE_REPO@$BRANCH"
 
 if protection_body | gh api -X PUT "repos/$OWNER/$STORE_REPO/branches/$BRANCH/protection" --input - >/dev/null 2>&1; then
-  echo "branch protection set: pull request required, code owner review required, six checks required, admins included"
+  echo "branch protection set: pull request required, code owner review required, ten checks required, admins included"
 else
   echo "branch protection API refused (private repo on a free plan?), trying a ruleset"
   ruleset_body | gh api -X POST "repos/$OWNER/$STORE_REPO/rulesets" --input - >/dev/null
-  echo "ruleset created: the same six checks, code owner review, no force push, no deletion"
+  echo "ruleset created: the same ten checks, code owner review, no force push, no deletion"
   echo "a ruleset is not read back by the branch protection endpoint; check it under Settings > Rules"
   exit 0
 fi
@@ -155,5 +155,5 @@ if wrong:
     print(f"{wrong} setting(s) do not match. The script and main disagree: fix one of them, do not ignore this.")
     sys.exit(1)
 print()
-print("main matches the script: a pull request, a code owner review, the six checks, admins included.")
+print("main matches the script: a pull request, a code owner review, the ten checks, admins included.")
 PY

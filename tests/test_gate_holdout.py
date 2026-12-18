@@ -13,6 +13,9 @@ from pathlib import Path
 import pytest
 
 GATES = Path(__file__).resolve().parents[1] / ".gates" / "gates.py"
+if not GATES.exists():
+    pytest.skip("the gate is not present in this tree", allow_module_level=True)
+
 _spec = importlib.util.spec_from_file_location("gates", GATES)
 gates = importlib.util.module_from_spec(_spec)
 # Register before executing: dataclasses resolves string annotations through

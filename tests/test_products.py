@@ -7,6 +7,19 @@ def test_health(client):
     assert response.json()["status"] == "ok"
 
 
+def test_health_commit_precedence(client, monkeypatch):
+    monkeypatch.delenv("APP_COMMIT", raising=False)
+    monkeypatch.delenv("SOURCE_COMMIT", raising=False)
+    assert client.get("/health").json()["commit"] == "unknown"
+
+    monkeypatch.setenv("SOURCE_COMMIT", "abc1234")
+    assert client.get("/health").json()["commit"] == "abc1234"
+
+    monkeypatch.setenv("APP_COMMIT", "deadbeef")
+    monkeypatch.setenv("SOURCE_COMMIT", "HEAD")
+    assert client.get("/health").json()["commit"] == "deadbeef"
+
+
 def test_catalog_starts_empty(client):
     response = client.get("/products")
     assert response.status_code == 200

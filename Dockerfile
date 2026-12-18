@@ -6,6 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
+# Baked at build time so a digest-deployed container reports the exact commit
+# that CI built and signed even if the host runtime overrides SOURCE_COMMIT=HEAD.
+ARG APP_COMMIT=""
+ENV APP_COMMIT=${APP_COMMIT}
+
 WORKDIR /srv
 
 # Every package, including the transitive ones, comes from the lock file with the
