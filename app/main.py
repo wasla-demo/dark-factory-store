@@ -31,11 +31,11 @@ app.include_router(admin.router)
 
 @app.get("/health", tags=["meta"])
 def health() -> dict[str, str]:
-    # Coolify injects the commit it built into the container. Without it there is
-    # no way to tell whether the process answering this request is the commit the
-    # gate approved, so it is reported here and never guessed.
+    # Prefer the commit baked into the image at build time (APP_COMMIT) so
+    # digest deployments are verifiable even when a platform injects
+    # SOURCE_COMMIT=HEAD; fall back to SOURCE_COMMIT for git-built deploys.
     return {
         "status": "ok",
         "version": __version__,
-        "commit": os.environ.get("SOURCE_COMMIT") or "unknown",
+        "commit": os.environ.get("APP_COMMIT") or os.environ.get("SOURCE_COMMIT") or "unknown",
     }

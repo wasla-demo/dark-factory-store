@@ -124,6 +124,7 @@ jobs:
           tag="$IMAGE_TAG"
           docker buildx build \
             --push \
+            --build-arg "APP_COMMIT=${GITHUB_SHA}" \
             --tag "$image:$tag" \
             --file Dockerfile \
             . > /dev/null
@@ -255,15 +256,8 @@ jobs:
     needs: attest
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # Quarantined, not fixed. Until the digest resource can pull the attested
-    # image, this job fails on every push to main, and a red run on main hides
-    # every other failure on main: the deploy and the probe that do touch the
-    # live site are green behind a red result nobody can read past.
-    # continue-on-error keeps this job running, so each push still produces the
-    # Coolify log that says why, and leaves the run's result to the jobs that
-    # serve the site. Deleting this line is the whole change back, and it goes
-    # when the pull works; nothing else depends on this job.
-    continue-on-error: true
+    environment:
+      name: production
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -409,16 +403,37 @@ jobs:
             echo "::error::Coolify refused the deploy with $status"
             exit 1
           fi
-          # The deployment uuid is what makes the log of this attempt readable
-          # after it fails, so it is kept even though nothing here needs it while
-          # the container is coming up. Coolify answers the deploy with the queue
-          # entry it just created, and that entry is what the log hangs off.
+          # Wait for the queued deployment itself to finish BEFORE polling the
+          # application status. Polling /applications/$uuid immediately after
+          # POST /api/v1/deploy reads the previous container's stale status
+          # (either a false failure from an old exited container or a false
+          # pass from the still-running previous release).
           deployment="$(jq -r '.deployments[0].deployment_uuid // empty' deploy.json 2>/dev/null || true)"
-          if [ -n "$deployment" ]; then
-            printf '%s' "$deployment" > deployment_uuid.txt
-            echo "deployment uuid: $deployment"
-          else
-            echo "::warning::Coolify answered the deploy without a deployment uuid, so a failure here will have no deployment log to read"
+          if [ -z "$deployment" ]; then
+            echo "::error::Coolify answered the deploy without a deployment uuid"
+            exit 1
+          fi
+          printf '%s' "$deployment" > deployment_uuid.txt
+          echo "deployment uuid: $deployment"
+          deadline=$((SECONDS + 1200))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            dep_body="$(curl -sS -H "Authorization: Bearer $COOLIFY_TOKEN" \
+              -H "Accept: application/json" --max-time 60 \
+              "$url/api/v1/deployments/$deployment")"
+            dep_status="$(printf '%s' "$dep_body" | jq -r '.status // "unknown"')"
+            echo "deployment status: $dep_status"
+            case "$dep_status" in
+              finished) break ;;
+              failed|cancelled)
+                echo "::error::digest deployment ended as $dep_status"
+                exit 1
+                ;;
+            esac
+            sleep 15
+          done
+          if [ "${dep_status:-}" != "finished" ]; then
+            echo "::error::digest deployment did not finish within twenty minutes (last: '${dep_status:-unknown}')"
+            exit 1
           fi
           last=""
           for attempt in $(seq 1 40); do
@@ -473,7 +488,14 @@ jobs:
             if [ "$code" = "200" ]; then
               head -c 200 health.json || true
               echo
-              echo "- \`$address/health\` answered 200" >> "$GITHUB_STEP_SUMMARY"
+              commit="$(jq -r '.commit // empty' health.json)"
+              echo "commit field: $commit"
+              echo "gated commit: $GATED_SHA"
+              if [ "$commit" != "$GATED_SHA" ]; then
+                echo "::error::the digest resource reports commit '$commit' but the gated commit is '$GATED_SHA'"
+                exit 1
+              fi
+              echo "- \`$address/health\` answered 200 with commit \`$commit\`" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 10
@@ -845,6 +867,8 @@ jobs:
     if: >-
       always() && !inputs.mirror &&
       (needs.deploy.result == 'success' || inputs.expected_sha != '')
+    environment:
+      name: production
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
