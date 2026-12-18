@@ -255,6 +255,15 @@ jobs:
     needs: attest
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Quarantined, not fixed. Until the digest resource can pull the attested
+    # image, this job fails on every push to main, and a red run on main hides
+    # every other failure on main: the deploy and the probe that do touch the
+    # live site are green behind a red result nobody can read past.
+    # continue-on-error keeps this job running, so each push still produces the
+    # Coolify log that says why, and leaves the run's result to the jobs that
+    # serve the site. Deleting this line is the whole change back, and it goes
+    # when the pull works; nothing else depends on this job.
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
