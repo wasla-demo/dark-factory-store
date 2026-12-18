@@ -61,3 +61,75 @@ fields back after patching them.
 owner rule would block every gate change forever. The holdout repository stays at zero collaborators
 so that approving a change to the gate does not come with the ability to read the tests that judge
 it. The two decisions pull in opposite directions on purpose, and this is where the line sits.
+
+## 2026-12-18 — The agent gets its own identity: a GitHub App, not a PAT
+
+**What was decided.** The coding agent stops working through a person's account. It gets its own
+GitHub App installation on this repository, scoped to contents and pull requests, with tokens minted
+per job that expire within the hour. No workflows write, no admin: it cannot edit
+`.github/workflows/` and cannot change the gate. The owner stays the reviewer.
+
+**Why an App rather than a personal access token.** A PAT is a long-lived secret that belongs to a
+person. It carries everything that person can do, it stays valid until someone remembers to revoke
+it, and it cannot be narrowed for one job. An installation token is minted for the job that needs it,
+expires in about an hour, and carries only what the installation was granted. The failure modes
+differ too: a leaked PAT is a standing credential, a leaked installation token is usually expired
+before anyone notices it.
+
+**Why this one matters more than it sounds.** The gate's claim is that an agent cannot wave its own
+change through. Today the agent works through a human account that is a code owner, so it can edit
+the workflows and can approve a change to the gate. Every other control here is only as strong as the
+weakest path around it, and that is the path. The App is also what makes the second code owner
+unnecessary: the reason two accounts sit in `CODEOWNERS` is that GitHub never lets an author approve
+their own pull request, and an App cannot review at all.
+
+**What changing it takes.** Create the App, install it on this repository only, grant contents and
+pull requests, store the App id and private key as secrets, and use them wherever the agent's
+credential is used today. Then read the branch rules back and confirm that a pull request authored by
+the App cannot merge without the owner's review.
+
+**Not done yet.** Decided, not installed. Until it is, the agent's identity and the owner's are still
+the same account.
+
+## 2026-12-18 — Central reusable workflows are the next step
+
+**What was decided.** The gate will live in one repository as reusable workflows the other
+repositories call, instead of being copied into each of them.
+
+**Why.** Copying is what happens today, so a hole in the gate is a hole in every copy, and a fix is
+one pull request per copy. The owner's other repositories are the reason it matters: the second copy
+is where the drift starts.
+
+**Why not this week.** Centralising changes how every workflow is invoked. This week's work went into
+making the gate trustworthy on one repository, and moving both at once would mean the thing being
+changed and the thing judging the change move together.
+
+**What it takes.** Put the six stages and the nine security jobs behind `workflow_call`, pass the
+per-repository facts (policy file, pins, image name, deploy target) as inputs rather than copies, and
+prove it on a second repository before touching a third.
+
+## 2026-12-18 — Deferred: splitting the work across three VMs
+
+**What was proposed.** Three virtual machines, so that the agent's code never runs on the same host as
+the control plane or the deployment.
+
+**Why it was deferred.** It is real isolation, and it is the wrong thing to buy first for one person
+with one server: three hosts to patch, three sets of credentials, three places to look when something
+is down, paid every week, against a threat that separating the agent's identity and scoping its token
+already moves a long way.
+
+**What would bring it back.** The agent getting a shell on a host that also serves customers, or a
+second person getting write access to the deployment path.
+
+## 2026-12-18 — Deferred: applying the tiers beyond this document
+
+**What was decided.** `docs/tiers.md` describes three tiers and their real costs, measured from this
+repository's runs. Only Tier 1 exists here. Rolling the other two out to other projects is deferred.
+
+**Why.** Writing the tiers down costs nothing and can be argued with. Rewriting three workflows to
+implement them, in the week the gate itself stopped being red, would put a proven path back into
+motion for a benefit nobody has measured yet. The first project that actually needs a light tier is
+the right place to build it, not this repository in advance.
+
+**What changing it takes.** A real repository that wants Tier 3, a workflow that runs the fast half of
+the gate there in under a minute, and a run on it that somebody has read.
