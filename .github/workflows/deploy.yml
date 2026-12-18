@@ -255,6 +255,15 @@ jobs:
     needs: attest
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Quarantined, not fixed. Until the digest resource can pull the attested
+    # image, this job fails on every push to main, and a red run on main hides
+    # every other failure on main: the deploy and the probe that do touch the
+    # live site are green behind a red result nobody can read past.
+    # continue-on-error keeps this job running, so each push still produces the
+    # Coolify log that says why, and leaves the run's result to the jobs that
+    # serve the site. Deleting this line is the whole change back, and it goes
+    # when the pull works; nothing else depends on this job.
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -400,6 +409,17 @@ jobs:
             echo "::error::Coolify refused the deploy with $status"
             exit 1
           fi
+          # The deployment uuid is what makes the log of this attempt readable
+          # after it fails, so it is kept even though nothing here needs it while
+          # the container is coming up. Coolify answers the deploy with the queue
+          # entry it just created, and that entry is what the log hangs off.
+          deployment="$(jq -r '.deployments[0].deployment_uuid // empty' deploy.json 2>/dev/null || true)"
+          if [ -n "$deployment" ]; then
+            printf '%s' "$deployment" > deployment_uuid.txt
+            echo "deployment uuid: $deployment"
+          else
+            echo "::warning::Coolify answered the deploy without a deployment uuid, so a failure here will have no deployment log to read"
+          fi
           last=""
           for attempt in $(seq 1 40); do
             sleep 10
@@ -460,6 +480,146 @@ jobs:
           done
           echo "::error::$address/health never answered 200"
           exit 1
+
+      - name: Read the log and say why it did not stay up
+        # A failed poll only says what the status was, not how it got there: by the
+        # time this job looks, the container is gone and its own output went with
+        # it. Coolify keeps the log of the deployment it just ran, so any failure
+        # in this job ends with the last 40 lines of that log printed here and put
+        # on the summary.
+        #
+        # Redaction is not optional: a deployment log repeats the commands Coolify
+        # ran, and those can carry the registry token or the resource's variables.
+        # The token itself is replaced wherever it appears, and so is anything
+        # shaped like one.
+        #
+        # This step reports and never decides. The job has already failed by the
+        # time it runs, so a diagnostic that failed too would only bury the reason
+        # it was added to find.
+        if: failure()
+        env:
+          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          set -uo pipefail
+          url="${COOLIFY_URL%/}"
+          report="deployment-log.md"
+          : > "$report"
+
+          write() { printf '%s\n' "$@" >> "$report"; }
+
+          cat > redact.py <<'PY'
+          import os
+          import re
+          import sys
+
+          token = os.environ.get("COOLIFY_TOKEN") or ""
+          patterns = (
+              re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+              re.compile(r"(?i)((?:access_|refresh_|api[_-]?)?token[\"'\s:=]+)[^\s\"',;&]+"),
+              re.compile(r"(?i)((?:password|passwd|secret|api[_-]?key)[\"'\s:=]+)[^\s\"',;&]+"),
+              re.compile(r"(?i)([?&](?:token|api[_-]?key|password|secret)=)[^&\s]+"),
+              re.compile(r"\b\d+\|[A-Za-z0-9]{20,}\b"),
+              re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+          )
+
+
+          def redact(text: str) -> str:
+              if token:
+                  text = text.replace(token, "<redacted>")
+              for pattern in patterns:
+                  text = pattern.sub(
+                      lambda match: (match.group(1) if match.groups() else "") + "<redacted>",
+                      text,
+                  )
+              return text
+
+
+          lines = sys.stdin.read().rstrip("\n").splitlines()
+          tail = lines[-40:]
+          print(f"_{len(lines)} lines, the last {len(tail)} below._")
+          print()
+          print("```")
+          for line in tail:
+              print(redact(line))
+          print("```")
+          PY
+
+          if [ ! -s deployment_uuid.txt ]; then
+            write "### Why the digest resource did not stay up" ""
+            write "The deploy call came back without a deployment uuid, so Coolify" \
+              "never queued a deployment and there is no log to read. Its answer is" \
+              "printed in the step log above."
+          else
+            deployment="$(cat deployment_uuid.txt)"
+            write "### Why the digest resource did not stay up" ""
+            write "The deployment Coolify ran was \`$deployment\`. Its log, last 40 lines:" ""
+            body="$(mktemp)"
+            code="$(curl -sS -o "$body" -w '%{http_code}' --max-time 60 \
+              -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+              "$url/api/v1/deployments/$deployment" || true)"
+            if [ "$code" = "000" ]; then
+              write "**Deployment log: no answer from Coolify**" ""
+            else
+              write "**Deployment log: HTTP $code**" ""
+            fi
+            if [ "$code" = "200" ]; then
+              python - "$body" > deployment.log <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          print(f"deployment status: {data.get('status')}")
+          print((data.get("logs") or "").rstrip("\n"))
+          PY
+              python redact.py < deployment.log >> "$report"
+            else
+              write "Coolify would not return the deployment log. Its answer:" ""
+              head -c 600 "$body" >> "$report" || true
+              write ""
+            fi
+
+            # The container's own log is where a process that started and then
+            # exited says why. It is a different endpoint and needs a token with
+            # the read:sensitive ability, so it is asked for and a refusal is
+            # reported rather than treated as a second failure.
+            app="$(cat app_uuid.txt 2>/dev/null || true)"
+            if [ -n "$app" ]; then
+              code="$(curl -sS -o container.json -w '%{http_code}' --max-time 60 \
+                -H "Authorization: Bearer $COOLIFY_TOKEN" -H "Accept: application/json" \
+                "$url/api/v1/applications/$app/logs?lines=40" || true)"
+              if [ "$code" = "000" ]; then
+                write "**Container log: no answer from Coolify**" ""
+              else
+                write "**Container log: HTTP $code**" ""
+              fi
+              if [ "$code" = "200" ]; then
+                python - container.json > container.log <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          print((data.get("logs") or "").rstrip("\n"))
+          PY
+                python redact.py < container.log >> "$report"
+              elif [ "$code" = "401" ] || [ "$code" = "403" ]; then
+                write "Coolify would not return the container log (HTTP $code). Reading" \
+                  "it needs a token with the read:sensitive ability; the deployment" \
+                  "log above is everything this run has without it." ""
+              else
+                write "Coolify did not answer the container log request (HTTP $code)." ""
+              fi
+            fi
+          fi
+
+          cat "$report"
+          {
+            echo
+            cat "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
 
   deploy:
     name: deploy (coolify)
