@@ -21,10 +21,10 @@ concurrency:
 
 jobs:
   tier-1:
-    uses: wasla-demo/platform-gates/.github/workflows/tier-1.yml@60275aa818c7f453b65c76253125707a1a8a52ab
+    uses: wasla-demo/platform-gates/.github/workflows/tier-1.yml@090e543d141d368767fb324bb0043d32cb2b2e94
     with:
       gates_repo: wasla-demo/platform-gates
-      gates_ref: 60275aa818c7f453b65c76253125707a1a8a52ab
+      gates_ref: 090e543d141d368767fb324bb0043d32cb2b2e94
       policy_path: .gates/security-policy.json
       pins_path: .gates/pins.json
     secrets:
