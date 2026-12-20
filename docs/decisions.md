@@ -88,8 +88,15 @@ pull requests, store the App id and private key as secrets, and use them whereve
 credential is used today. Then read the branch rules back and confirm that a pull request authored by
 the App cannot merge without the owner's review.
 
-**Not done yet.** Decided, not installed. Until it is, the agent's identity and the owner's are still
-the same account.
+**Done (2026-12-20).** Installed as `wasla-demo-df-coder` (App ID `6310128`, installation `195172165`)
+via the 1-click GitHub App Manifest flow, restricted strictly to `wasla-demo/dark-factory-store` with
+`contents: write`, `pull_requests: write`, `checks: read`, and `metadata: read` (no `workflows`, no
+`administration`, and not installed on `wasla-demo/dark-factory-holdout`). Live boundary proofs
+verified with a freshly minted 1-hour repo-scoped installation token: holdout reads return `HTTP 404`,
+attempts to modify `.github/workflows/` on a branch fail with `HTTP 403` (`Resource not accessible by
+integration`), and direct writes to `main` fail with `HTTP 409` (`Changes must be made through a pull
+request. 10 of 10 required status checks are expected.`). This decision update was itself committed and
+opened as a pull request by `wasla-demo-df-coder[bot]`.
 
 ## 2026-12-18 — Central reusable workflows are the next step
 
