@@ -74,6 +74,7 @@ def _http_request(
     finally:
         conn.close()
 
+
 ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = ROOT / ".gates" / "report.json"
 SECRETS_BASELINE_PATH = ROOT / ".gates" / "secrets-baseline.json"
