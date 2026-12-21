@@ -18,9 +18,9 @@ name: gates
 # cannot read that repository either.
 #
 # Cost control, on purpose:
-#   * a pull request runs all six stages; a push to main runs only the four fast
-#     ones, because main only ever receives code a pull request already proved
-#     (the holdout clone and the docker build are the expensive parts)
+#   * both pull requests and pushes to main build the image and run gate-holdout
+#     so a merge commit on main is verified against the private suite as well;
+#     only mutation testing is skipped on push (already verified on the PR)
 #
 # The gate itself builds the image, boots the container on a free port, waits for
 # /health, runs the private acceptance suite against it over HTTP, and removes the
@@ -133,14 +133,13 @@ jobs:
           exit 1
 
       - name: Set up docker buildx with the Actions layer cache
-        if: github.event_name != 'push'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
 
       - name: Run the gate
         if: github.event_name != 'workflow_dispatch'
         env:
           EVENT_NAME: ${{ github.event_name }}
-          GATE_DOCKER_CACHE: ${{ github.event_name == 'pull_request' && 'gha' || '' }}
+          GATE_DOCKER_CACHE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'gha' || '' }}
           # Optional, and empty when the secret does not exist (forks never get it).
           # Any endpoint that accepts a JSON POST works: an n8n Webhook node, a
           # small lambda, a URL that drops the body on the floor. Best effort by
@@ -152,8 +151,8 @@ jobs:
             echo "pull request: every stage that does not need the private suite"
             python .gates/gates.py --only secrets,lint,types,unit,mutation,build
           else
-            echo "push to main: fast stages only, the pull request already ran the rest"
-            python .gates/gates.py --only secrets,lint,types,unit
+            echo "push to main: run fast stages and build image for holdout verification"
+            python .gates/gates.py --only secrets,lint,types,unit,build
           fi
 
       - name: Keep the built image for the holdout job
@@ -161,14 +160,14 @@ jobs:
         # as an artifact rather than being rebuilt: what the suite tests is then
         # exactly the image this job built and checked, not a second build of the
         # same commit that could differ.
-        if: github.event_name != 'push' && success()
+        if: success()
         run: |
           set -euo pipefail
           docker save dark-factory-store:gate | gzip -1 > gate-image.tar.gz
           ls -l gate-image.tar.gz
 
       - name: Upload the built image
-        if: github.event_name != 'push' && success()
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: gate-image
@@ -201,7 +200,6 @@ jobs:
     name: gate-holdout
     # The only job that holds the private-suite token, and it runs no test from
     # the pull request: the image it tests was built and checked in gate-build.
-    if: github.event_name != 'push'
     needs: gate-build
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -334,10 +332,6 @@ jobs:
           if [ "$BUILD_RESULT" != "success" ]; then
             echo "::error::gate-build did not pass, so the gate fails"
             exit 1
-          fi
-          if [ "$EVENT_NAME" = "push" ]; then
-            echo "a push to main runs the fast stages only; the pull request ran the private suite"
-            exit 0
           fi
           if [ "$HOLDOUT_RESULT" != "success" ]; then
             echo "::error::gate-holdout did not pass, so the gate fails"

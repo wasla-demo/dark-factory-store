@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -39,12 +40,39 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from defusedxml import ElementTree as ET
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, bytes]:
+    """Perform an HTTP/HTTPS request strictly rejecting non-network schemes (e.g. file://)."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Unsupported or invalid URL scheme for HTTP request: {url!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn_cls = (
+        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    )
+    conn = conn_cls(parsed.hostname, port, timeout=timeout)
+    try:
+        conn.request(method, target, body=body, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORT_PATH = ROOT / ".gates" / "report.json"
@@ -452,15 +480,14 @@ class StatusFeed:
     def post(self, payload: dict) -> None:
         if not self.webhook_url:
             return
-        request = urllib.request.Request(
-            self.webhook_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "dark-factory-gate"},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=WEBHOOK_TIMEOUT_SECONDS) as response:
-                response.read()
+            _http_request(
+                self.webhook_url,
+                method="POST",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "dark-factory-gate"},
+                timeout=WEBHOOK_TIMEOUT_SECONDS,
+            )
         except Exception as exc:  # best effort: a broken webhook never fails the gate
             print(f"GATE webhook: {type(exc).__name__}: {exc} (ignored)", file=sys.stderr)
 
@@ -984,11 +1011,11 @@ def wait_for_health(url: str, seconds: int = 60) -> tuple[bool, str]:
     body = ""
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2) as response:
-                body = response.read().decode()
-                if response.status == 200 and '"status":"ok"' in body.replace(" ", ""):
-                    return True, body
-        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            status, raw = _http_request(url, timeout=2)
+            body = raw.decode()
+            if status == 200 and '"status":"ok"' in body.replace(" ", ""):
+                return True, body
+        except (OSError, http.client.HTTPException, ValueError):
             pass
         time.sleep(1)
     return False, body
