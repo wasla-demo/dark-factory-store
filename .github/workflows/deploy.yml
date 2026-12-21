@@ -953,6 +953,149 @@ jobs:
           fi
           echo "probe passed: commit matches, inside the time bound, no leak path served"
 
+  alert-on-failure:
+    name: alert (deploy failure)
+    needs: [attest, deploy-digest, deploy, probe]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      (
+        needs.attest.result == 'failure' ||
+        needs.deploy-digest.result == 'failure' ||
+        needs.deploy.result == 'failure' ||
+        needs.probe.result == 'failure'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open incident issue and notify optional webhook
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          ATTEST_RESULT: ${{ needs.attest.result }}
+          DEPLOY_DIGEST_RESULT: ${{ needs.deploy-digest.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          PROBE_RESULT: ${{ needs.probe.result }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import http.client
+          import json
+          import os
+          import sys
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          sha = os.environ["COMMIT_SHA"]
+          short_sha = sha[:12]
+          run_url = f"{os.environ['SERVER_URL']}/{repo}/actions/runs/{os.environ['RUN_ID']}"
+          results = {
+              "attest": os.environ["ATTEST_RESULT"],
+              "deploy-digest": os.environ["DEPLOY_DIGEST_RESULT"],
+              "deploy": os.environ["DEPLOY_RESULT"],
+              "probe": os.environ["PROBE_RESULT"],
+          }
+          token = os.environ["GH_TOKEN"]
+
+          def gh_post(path: str, payload: dict) -> tuple[int, str]:
+              conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  conn.request(
+                      "POST",
+                      path,
+                      body=json.dumps(payload).encode("utf-8"),
+                      headers={
+                          "Authorization": f"Bearer {token}",
+                          "Accept": "application/vnd.github+json",
+                          "Content-Type": "application/json",
+                          "User-Agent": "dark-factory-deploy-alert",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  resp = conn.getresponse()
+                  return resp.status, resp.read().decode("utf-8", errors="replace")
+              finally:
+                  conn.close()
+
+          for label, color in (("incident", "d93f0b"), ("deploy-failed", "b60205")):
+              status, body = gh_post(f"/repos/{repo}/labels", {"name": label, "color": color})
+              if status not in (200, 201, 422):
+                  print(f"warning: label {label} returned HTTP {status}: {body[:200]}", file=sys.stderr)
+
+          rows = "\n".join(f"| `{k}` | `{v}` |" for k, v in results.items())
+          issue_body = (
+              f"Deployment or live probe failed for commit `{sha}`.\n\n"
+              f"| Job | Result |\n"
+              f"| :--- | :--- |\n"
+              f"{rows}\n\n"
+              f"- **Workflow run:** {run_url}\n"
+              f"- **Rollback command:**\n"
+              f"  ```bash\n"
+              f"  gh workflow run deploy.yml -f sha=<previous-good-sha>\n"
+              f"  ```\n"
+          )
+          issue_payload = {
+              "title": f"Deploy failed on main ({short_sha})",
+              "body": issue_body,
+              "labels": ["incident", "deploy-failed"],
+          }
+          status, resp_body = gh_post(f"/repos/{repo}/issues", issue_payload)
+          if status not in (200, 201):
+              print(f"::error::failed to open incident issue: HTTP {status}: {resp_body[:300]}", file=sys.stderr)
+              sys.exit(1)
+          issue_url = json.loads(resp_body).get("html_url", "")
+          print(f"Opened incident issue: {issue_url}")
+
+          webhook = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+          if webhook:
+              parsed = urllib.parse.urlsplit(webhook)
+              if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                  print("warning: ALERT_WEBHOOK_URL is not a valid http/https URL (ignored)", file=sys.stderr)
+              else:
+                  port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                  path = parsed.path or "/"
+                  if parsed.query:
+                      path = f"{path}?{parsed.query}"
+                  conn_cls = (
+                      http.client.HTTPSConnection
+                      if parsed.scheme == "https"
+                      else http.client.HTTPConnection
+                  )
+                  payload = {
+                      "event": "deploy_failed",
+                      "repo": repo,
+                      "sha": sha,
+                      "run_url": run_url,
+                      "issue_url": issue_url,
+                      "results": results,
+                  }
+                  conn = conn_cls(parsed.hostname, port, timeout=10)
+                  try:
+                      conn.request(
+                          "POST",
+                          path,
+                          body=json.dumps(payload).encode("utf-8"),
+                          headers={
+                              "Content-Type": "application/json",
+                              "User-Agent": "dark-factory-deploy-alert",
+                          },
+                      )
+                      wresp = conn.getresponse()
+                      wresp.read()
+                      print(f"Sent alert webhook: HTTP {wresp.status}")
+                  except Exception as exc:
+                      print(f"warning: alert webhook failed: {type(exc).__name__}: {exc} (ignored)", file=sys.stderr)
+                  finally:
+                      conn.close()
+          PY
+
   # Maintenance, not part of a deployment: it copies every docker.io image the
   # gate uses into this repository's own GHCR namespace, where pulls are anonymous
   # and not rate limited by IP, and prints the digest to pin. docker.io rate limits
